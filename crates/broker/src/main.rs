@@ -105,6 +105,7 @@ pub struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let args = Args::parse();
 
     let server_cert_pem = fs::read_to_string(&args.tls_cert).map_err(|e| {
