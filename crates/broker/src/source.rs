@@ -1,47 +1,253 @@
-//! Where credentials come from. GitHub minting sits behind a trait so tests and the
-//! OpenBao-signed implementation plug in the same way.
-use std::{collections::HashMap, future::Future};
+//! Pluggable credential sources and lease storage.
+//!
+//! A single `CredentialSource` trait abstracts token minting and revocation.
+//! `SourceRegistry` validates source existence and scopes against policy at startup.
+//! `LeaseStore` persists lease metadata and tracks runner lockout on failed revokes.
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
-/// A minted credential and its expiry (unix seconds); held secrets have none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Issued {
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::policy::{Denied, Policy, PolicyError};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A credential minted by a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedLease {
     pub token: String,
     pub expires_at: Option<u64>,
+    pub upstream_handle: Option<String>,
+    pub revocable: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
-    #[error("upstream refused or failed: {0}")]
+    #[error("upstream error: {0}")]
     Upstream(String),
-    #[error("no secret named {0}")]
-    Missing(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("revoke failed: {0}")]
+    RevokeFailed(String),
 }
 
-/// Mints GitHub App installation tokens narrowed by repository and permission profile.
-pub trait GithubApi: Send + Sync + 'static {
-    fn installation_token(
+/// A pluggable backend that mints and revokes credentials for a class of targets.
+pub trait CredentialSource: Send + Sync {
+    /// The unique name of this source (e.g. "github", "transit", "static").
+    fn name(&self) -> &str;
+
+    /// Validates the format and parameters of a scope defined in the policy file.
+    fn validate_scope(&self, scope: &serde_json::Value) -> Result<(), PolicyError>;
+
+    /// Ensures that an optional requested narrowing does not widen permissions granted by the rule scope.
+    fn validate_narrowing(
         &self,
-        repos: &[String],
-        write: bool,
-    ) -> impl Future<Output = Result<Issued, SourceError>> + Send;
+        rule_scope: &serde_json::Value,
+        req_narrow: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, Denied>;
+
+    /// Mints a fresh credential scoped as specified for at most `ttl_secs`.
+    fn mint<'a>(
+        &'a self,
+        scope: &'a serde_json::Value,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<MintedLease, SourceError>>;
+
+    /// Revokes an active credential given the upstream handle saved at mint time.
+    fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>>;
 }
 
-/// Held secrets by name (for example the Anthropic key), never logged.
-#[derive(Clone, Default)]
-pub struct StaticSecrets(HashMap<String, String>);
+/// Registry of known credential sources.
+#[derive(Default, Clone)]
+pub struct SourceRegistry {
+    sources: HashMap<String, Arc<dyn CredentialSource>>,
+}
 
-impl StaticSecrets {
-    pub fn new(map: HashMap<String, String>) -> Self {
-        Self(map)
+impl SourceRegistry {
+    pub fn new() -> Self {
+        Self {
+            sources: HashMap::new(),
+        }
     }
 
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
+    pub fn register(&mut self, source: Arc<dyn CredentialSource>) {
+        self.sources.insert(source.name().to_string(), source);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn CredentialSource>> {
+        self.sources.get(name)
+    }
+
+    /// Validates that every rule in the policy references a registered source,
+    /// and that each rule's scope is accepted by the respective source.
+    pub fn validate_policy(&self, policy: &Policy) -> Result<(), PolicyError> {
+        for rule in policy.rules() {
+            let source = self.sources.get(&rule.source).ok_or_else(|| {
+                PolicyError::Invalid(format!("unknown credential source '{}'", rule.source))
+            })?;
+            source.validate_scope(&rule.scope)?;
+        }
+        Ok(())
     }
 }
 
-impl std::fmt::Debug for StaticSecrets {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StaticSecrets").finish_non_exhaustive()
+/// An active or historical lease record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    pub lease_id: String,
+    pub spiffe_id: String,
+    pub target: String,
+    pub source: String,
+    pub upstream_handle: Option<String>,
+    pub expires_at: Option<u64>,
+    pub revocable: bool,
+    pub revoked: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("lease store error: {0}")]
+    Storage(String),
+}
+
+/// Storage interface for active lease records and runner lockout states.
+pub trait LeaseStore: Send + Sync {
+    fn put<'a>(&'a self, lease: LeaseRecord) -> BoxFuture<'a, Result<(), StoreError>>;
+    fn get<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<LeaseRecord>, StoreError>>;
+    fn mark_revoked<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
+    fn mark_runner_locked<'a>(
+        &'a self,
+        spiffe_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+    fn is_runner_locked<'a>(
+        &'a self,
+        spiffe_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StoreError>>;
+}
+
+/// In-memory lease store suitable for testing and local operation.
+#[derive(Default, Clone)]
+pub struct InMemoryLeaseStore {
+    leases: Arc<RwLock<HashMap<String, LeaseRecord>>>,
+    locked_runners: Arc<RwLock<HashSet<String>>>,
+}
+
+impl InMemoryLeaseStore {
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    pub async fn all_leases(&self) -> Vec<LeaseRecord> {
+        self.leases.read().await.values().cloned().collect()
+    }
+}
+
+impl LeaseStore for InMemoryLeaseStore {
+    fn put<'a>(&'a self, lease: LeaseRecord) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.leases
+                .write()
+                .await
+                .insert(lease.lease_id.clone(), lease);
+            Ok(())
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<LeaseRecord>, StoreError>> {
+        Box::pin(async move {
+            let map = self.leases.read().await;
+            Ok(map.get(lease_id).cloned())
+        })
+    }
+
+    fn mark_revoked<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut map = self.leases.write().await;
+            if let Some(record) = map.get_mut(lease_id) {
+                record.revoked = true;
+            }
+            Ok(())
+        })
+    }
+
+    fn mark_runner_locked<'a>(
+        &'a self,
+        spiffe_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.locked_runners
+                .write()
+                .await
+                .insert(spiffe_id.to_string());
+            Ok(())
+        })
+    }
+
+    fn is_runner_locked<'a>(
+        &'a self,
+        spiffe_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move { Ok(self.locked_runners.read().await.contains(spiffe_id)) })
+    }
+}
+
+/// Standard helper to validate narrowing for repo-and-write style scopes.
+pub fn validate_repo_write_narrowing(
+    rule_scope: &serde_json::Value,
+    req_narrow: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, Denied> {
+    let Some(narrow) = req_narrow else {
+        return Ok(rule_scope.clone());
+    };
+
+    // If rule defines allowed repos, req_narrow cannot request repos outside the rule
+    if let Some(rule_repos) = rule_scope.get("repos").and_then(|r| r.as_array()) {
+        let allowed_repos: HashSet<String> = rule_repos
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(req_repos) = narrow.get("repos").and_then(|r| r.as_array()) {
+            for req_repo in req_repos {
+                if let Some(s) = req_repo.as_str() {
+                    if !allowed_repos.contains(s) {
+                        return Err(Denied::ScopeWidening);
+                    }
+                }
+            }
+        }
+    }
+
+    // If rule has write == false, narrow cannot ask for write == true
+    let rule_write = rule_scope
+        .get("write")
+        .and_then(|w| w.as_bool())
+        .unwrap_or(false);
+    let req_write = narrow
+        .get("write")
+        .and_then(|w| w.as_bool())
+        .unwrap_or(rule_write);
+
+    if !rule_write && req_write {
+        return Err(Denied::ScopeWidening);
+    }
+
+    // Merge: start from rule_scope, overlay requested narrowing
+    let mut merged = rule_scope.clone();
+    if let (Some(m_obj), Some(n_obj)) = (merged.as_object_mut(), narrow.as_object()) {
+        for (k, v) in n_obj {
+            m_obj.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(merged)
 }

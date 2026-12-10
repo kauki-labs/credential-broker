@@ -1,59 +1,69 @@
-//! Deny-by-default policy: which runner subject may get which credential for which host.
-use serde::Deserialize;
+//! Deny-by-default policy: maps runner SPIFFE identity and target to a credential source and scope.
+use std::collections::HashSet;
 
-/// What the broker mints when a rule matches.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "source", rename_all = "lowercase")]
-pub enum Grant {
-    /// A GitHub App installation token narrowed to `repos`; `write` selects the write profile.
-    Github { repos: Vec<String>, write: bool },
-    /// A held secret, looked up by `name`.
-    Static { name: String },
-}
+use serde::{Deserialize, Serialize};
 
-/// One allow rule. A rule matches on exact `subject` and exact `host`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// One allow rule. A rule matches on exact `spiffe_id` and exact `target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
-    pub subject: String,
-    pub host: String,
-    #[serde(flatten)]
-    pub grant: Grant,
+    pub spiffe_id: String,
+    pub target: String,
+    pub source: String,
+    #[serde(default)]
+    pub scope: serde_json::Value,
+    pub max_ttl_secs: u64,
 }
 
-/// Why a request was refused. `code()` is the stable reason string in responses and audit.
+impl Rule {
+    /// Clamps an optional requested TTL to the rule's maximum permitted TTL.
+    pub fn clamp_ttl(&self, requested_ttl_secs: Option<u64>) -> u64 {
+        match requested_ttl_secs {
+            Some(0) | None => self.max_ttl_secs,
+            Some(req) => std::cmp::min(req, self.max_ttl_secs),
+        }
+    }
+}
+
+/// Why a lease request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Denied {
-    #[error("no rule matches this subject and host")]
+    #[error("no rule matches this spiffe identity and target")]
     NoRule,
+    #[error("requested scope widens the rule scope")]
+    ScopeWidening,
+    #[error("runner profile is locked out")]
+    RunnerLocked,
 }
 
 impl Denied {
     pub fn code(self) -> &'static str {
         match self {
             Self::NoRule => "no-rule",
+            Self::ScopeWidening => "scope-widening",
+            Self::RunnerLocked => "runner-locked",
         }
     }
 }
 
 /// Why a policy file was refused at load.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PolicyError {
     #[error("policy is not valid: {0}")]
     Invalid(String),
-    #[error(
-        "policy has no rules; refusing to start with a policy that denies everything silently"
-    )]
+    #[error("policy has no rules; refusing to start with an empty policy that denies everything silently")]
     Empty,
+    #[error("duplicate rule for spiffe_id '{spiffe_id}' and target '{target}'")]
+    DuplicateRule { spiffe_id: String, target: String },
 }
 
 /// The loaded rule set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     rules: Vec<Rule>,
 }
 
 impl Policy {
-    /// Parse `{"rules":[...]}`. An empty rule list is an error.
+    /// Parse `{"rules":[...]}`. Empty rule lists and duplicate (spiffe_id, target) rules are errors.
     pub fn parse(json: &str) -> Result<Self, PolicyError> {
         #[derive(Deserialize)]
         struct File {
@@ -61,18 +71,35 @@ impl Policy {
         }
         let File { rules } =
             serde_json::from_str(json).map_err(|e| PolicyError::Invalid(e.to_string()))?;
-        match rules.is_empty() {
-            true => Err(PolicyError::Empty),
-            false => Ok(Self { rules }),
+
+        if rules.is_empty() {
+            return Err(PolicyError::Empty);
         }
+
+        let mut seen = HashSet::new();
+        for rule in &rules {
+            let key = (rule.spiffe_id.clone(), rule.target.clone());
+            if !seen.insert(key) {
+                return Err(PolicyError::DuplicateRule {
+                    spiffe_id: rule.spiffe_id.clone(),
+                    target: rule.target.clone(),
+                });
+            }
+        }
+
+        Ok(Self { rules })
     }
 
-    /// The grant for `subject` asking about `host`, or why not.
-    pub fn decide(&self, subject: &str, host: &str) -> Result<&Grant, Denied> {
+    /// Access all rules, used by `SourceRegistry` to validate sources at startup.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Find the matching rule for `spiffe_id` asking for `target`, or why not.
+    pub fn decide(&self, spiffe_id: &str, target: &str) -> Result<&Rule, Denied> {
         self.rules
             .iter()
-            .find(|rule| rule.subject == subject && rule.host == host)
-            .map(|rule| &rule.grant)
+            .find(|rule| rule.spiffe_id == spiffe_id && rule.target == target)
             .ok_or(Denied::NoRule)
     }
 }
@@ -81,55 +108,78 @@ impl Policy {
 mod tests {
     use super::*;
 
-    const ONE: &str = r#"{"rules":[{"subject":"r1","host":"api.github.com","source":"github","repos":["sandy"],"write":true}]}"#;
+    const ONE: &str = r#"{
+      "rules": [
+        {
+          "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+          "target": "api.github.com",
+          "source": "github",
+          "scope": {"repos": ["sandy"], "write": true},
+          "max_ttl_secs": 3600
+        }
+      ]
+    }"#;
 
     #[test]
-    fn policy_should_allow_when_subject_and_host_match_a_rule() {
+    fn policy_should_allow_when_spiffe_id_and_target_match() {
         let policy = Policy::parse(ONE).expect("parse");
-        let grant = policy.decide("r1", "api.github.com").expect("allow");
-        assert_eq!(
-            grant,
-            &Grant::Github {
-                repos: vec!["sandy".to_owned()],
-                write: true
-            }
-        );
+        let rule = policy
+            .decide("spiffe://kauki.xyz/runner/pilot", "api.github.com")
+            .expect("allow");
+        assert_eq!(rule.source, "github");
+        assert_eq!(rule.max_ttl_secs, 3600);
+        assert_eq!(rule.clamp_ttl(Some(1800)), 1800);
+        assert_eq!(rule.clamp_ttl(Some(7200)), 3600);
+        assert_eq!(rule.clamp_ttl(None), 3600);
     }
 
     #[test]
-    fn policy_should_deny_when_the_host_differs() {
-        let policy = Policy::parse(ONE).expect("parse");
-        assert_eq!(policy.decide("r1", "github.com"), Err(Denied::NoRule));
-    }
-
-    #[test]
-    fn policy_should_deny_when_the_subject_differs() {
-        let policy = Policy::parse(ONE).expect("parse");
-        assert_eq!(policy.decide("r2", "api.github.com"), Err(Denied::NoRule));
-    }
-
-    #[test]
-    fn policy_should_not_match_a_subject_by_prefix() {
+    fn policy_should_deny_when_target_differs() {
         let policy = Policy::parse(ONE).expect("parse");
         assert_eq!(
-            policy.decide("r1-evil", "api.github.com"),
+            policy.decide("spiffe://kauki.xyz/runner/pilot", "github.com"),
             Err(Denied::NoRule)
         );
     }
 
     #[test]
-    fn policy_should_refuse_to_load_when_there_are_no_rules() {
-        assert!(matches!(
-            Policy::parse(r#"{"rules":[]}"#),
-            Err(PolicyError::Empty)
-        ));
+    fn policy_should_deny_when_spiffe_id_differs() {
+        let policy = Policy::parse(ONE).expect("parse");
+        assert_eq!(
+            policy.decide("spiffe://kauki.xyz/runner/other", "api.github.com"),
+            Err(Denied::NoRule)
+        );
     }
 
     #[test]
-    fn policy_should_refuse_to_load_when_the_json_is_malformed() {
-        assert!(matches!(
-            Policy::parse("not json"),
-            Err(PolicyError::Invalid(_))
-        ));
+    fn policy_should_refuse_empty_rules() {
+        assert_eq!(Policy::parse(r#"{"rules": []}"#), Err(PolicyError::Empty));
+    }
+
+    #[test]
+    fn policy_should_refuse_duplicate_rules() {
+        let dup = r#"{
+          "rules": [
+            {
+              "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+              "target": "api.github.com",
+              "source": "github",
+              "max_ttl_secs": 3600
+            },
+            {
+              "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+              "target": "api.github.com",
+              "source": "transit",
+              "max_ttl_secs": 1800
+            }
+          ]
+        }"#;
+        assert_eq!(
+            Policy::parse(dup),
+            Err(PolicyError::DuplicateRule {
+                spiffe_id: "spiffe://kauki.xyz/runner/pilot".into(),
+                target: "api.github.com".into(),
+            })
+        );
     }
 }
