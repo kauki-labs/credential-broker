@@ -21,6 +21,7 @@
           packages = with pkgs; [
             cargo
             clippy
+            openbao
             rustc
             rustfmt
           ];
