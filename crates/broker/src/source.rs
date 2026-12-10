@@ -90,7 +90,12 @@ impl SourceRegistry {
             let source = self.sources.get(&rule.source).ok_or_else(|| {
                 PolicyError::Invalid(format!("unknown credential source '{}'", rule.source))
             })?;
-            source.validate_scope(&rule.scope)?;
+            source.validate_scope(&rule.scope).map_err(|e| {
+                PolicyError::Invalid(format!(
+                    "rule for '{}' -> '{}': {}",
+                    rule.spiffe_id, rule.target, e
+                ))
+            })?;
         }
         Ok(())
     }

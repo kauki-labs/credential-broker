@@ -1,0 +1,412 @@
+//! OpenBao Transit GitHub App credential source.
+//!
+//! Issues short-lived installation access tokens signed via OpenBao Transit RS256,
+//! constrained to the `external` GitHub App permissions ceiling:
+//! - metadata: read
+//! - contents: read | write
+//! - pull_requests: read | write
+//! - issues: read | write
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::json;
+
+use crate::{
+    openbao::client::OpenBaoClient,
+    policy::{Denied, PolicyError},
+    source::{BoxFuture, CredentialSource, MintedLease, SourceError},
+};
+
+pub fn sanitize_error(message: &str, secrets: &[&str]) -> String {
+    let mut sanitized = message.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "[REDACTED]");
+        }
+    }
+    sanitized
+}
+
+fn parse_repos(val: &serde_json::Value) -> Option<Vec<String>> {
+    let arr = val.get("repos").or_else(|| val.get("repositories"))?;
+    let list = arr.as_array()?;
+    let mut repos = Vec::new();
+    for item in list {
+        let s = item.as_str()?;
+        repos.push(s.to_string());
+    }
+    Some(repos)
+}
+
+fn is_valid_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+/// CredentialSource backing GitHub installation access tokens using an RSA key in OpenBao Transit.
+#[derive(Clone)]
+pub struct OpenBaoTransitGithub {
+    name: String,
+    app_id: String,
+    installation_id: String,
+    transit_mount: String,
+    transit_key: String,
+    api_base: String,
+    openbao: Arc<OpenBaoClient>,
+    http_client: reqwest::Client,
+}
+
+impl OpenBaoTransitGithub {
+    pub fn new(
+        app_id: impl Into<String>,
+        installation_id: impl Into<String>,
+        transit_mount: impl Into<String>,
+        transit_key: impl Into<String>,
+        api_base: impl Into<String>,
+        openbao: Arc<OpenBaoClient>,
+    ) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest client build");
+
+        Self {
+            name: "github".to_string(),
+            app_id: app_id.into(),
+            installation_id: installation_id.into(),
+            transit_mount: transit_mount.into(),
+            transit_key: transit_key.into(),
+            api_base: api_base.into().trim_end_matches('/').to_string(),
+            openbao,
+            http_client,
+        }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+}
+
+impl CredentialSource for OpenBaoTransitGithub {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn validate_scope(&self, scope: &serde_json::Value) -> Result<(), PolicyError> {
+        let obj = scope
+            .as_object()
+            .ok_or_else(|| PolicyError::Invalid("github scope must be a JSON object".into()))?;
+
+        // 1. Repositories list: must be non-empty and valid repo names
+        let repos = parse_repos(scope).ok_or_else(|| {
+            PolicyError::Invalid("github scope must specify a 'repos' array".into())
+        })?;
+
+        if repos.is_empty() {
+            return Err(PolicyError::Invalid(
+                "github scope 'repos' array must not be empty".into(),
+            ));
+        }
+
+        for repo in &repos {
+            if !is_valid_repo_name(repo) {
+                return Err(PolicyError::Invalid(format!(
+                    "invalid repository name '{}' in github scope",
+                    repo
+                )));
+            }
+        }
+
+        // 2. Ceilings check: permissions must stay within external App ceiling:
+        // metadata: read, contents: read|write, pull_requests: read|write, issues: read|write
+        if let Some(perms) = obj.get("permissions") {
+            let p_obj = perms.as_object().ok_or_else(|| {
+                PolicyError::Invalid("permissions field must be an object".into())
+            })?;
+            for (key, val) in p_obj {
+                let val_str = val.as_str().ok_or_else(|| {
+                    PolicyError::Invalid(format!("permission value for '{}' must be a string", key))
+                })?;
+                match key.as_str() {
+                    "metadata" => {
+                        if val_str != "read" {
+                            return Err(PolicyError::Invalid(
+                                "metadata permission ceiling is 'read'".into(),
+                            ));
+                        }
+                    }
+                    "contents" | "pull_requests" | "issues" => {
+                        if val_str != "read" && val_str != "write" {
+                            return Err(PolicyError::Invalid(format!(
+                                "permission for '{}' must be 'read' or 'write'",
+                                key
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(PolicyError::Invalid(format!(
+                            "permission '{}' is outside external App ceiling",
+                            other
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Check for any unauthorized top-level keys
+        for key in obj.keys() {
+            if key != "repos" && key != "repositories" && key != "write" && key != "permissions" {
+                return Err(PolicyError::Invalid(format!(
+                    "unrecognized key '{}' in github scope",
+                    key
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_narrowing(
+        &self,
+        rule_scope: &serde_json::Value,
+        req_narrow: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, Denied> {
+        let Some(narrow) = req_narrow else {
+            return Ok(rule_scope.clone());
+        };
+
+        let rule_repos = parse_repos(rule_scope).unwrap_or_default();
+        let rule_repo_set: HashSet<String> = rule_repos.into_iter().collect();
+        let rule_write = rule_scope
+            .get("write")
+            .and_then(|w| w.as_bool())
+            .unwrap_or(false);
+
+        // Check repositories narrowing
+        let narrowed_repos = if let Some(req_repos) = parse_repos(narrow) {
+            if req_repos.is_empty() {
+                return Err(Denied::ScopeWidening);
+            }
+            for r in &req_repos {
+                if !rule_repo_set.contains(r) {
+                    // Widening to a repo not permitted by rule
+                    return Err(Denied::ScopeWidening);
+                }
+            }
+            req_repos
+        } else {
+            rule_repo_set.into_iter().collect()
+        };
+
+        // Check write permission narrowing
+        let narrowed_write = if let Some(req_write) = narrow.get("write").and_then(|w| w.as_bool())
+        {
+            if !rule_write && req_write {
+                // Widening from read to write
+                return Err(Denied::ScopeWidening);
+            }
+            req_write
+        } else {
+            rule_write
+        };
+
+        Ok(json!({
+            "repos": narrowed_repos,
+            "write": narrowed_write,
+        }))
+    }
+
+    fn mint<'a>(
+        &'a self,
+        scope: &'a serde_json::Value,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
+        Box::pin(async move {
+            let repos = parse_repos(scope)
+                .ok_or_else(|| SourceError::Upstream("missing repos in validated scope".into()))?;
+            let write = scope
+                .get("write")
+                .and_then(|w| w.as_bool())
+                .unwrap_or(false);
+
+            let level = if write { "write" } else { "read" };
+
+            // 1. Construct RS256 App JWT
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let iat = now.saturating_sub(60);
+            let exp = now + 540; // 9 minutes
+
+            let header = json!({
+                "alg": "RS256",
+                "typ": "JWT"
+            });
+            let payload = json!({
+                "iat": iat,
+                "exp": exp,
+                "iss": self.app_id
+            });
+
+            let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string());
+            let payload_b64 = URL_SAFE_NO_PAD.encode(payload.to_string());
+            let signing_input = format!("{}.{}", header_b64, payload_b64);
+
+            let jwt_sig_b64 = self
+                .openbao
+                .transit_sign_rs256_b64url(
+                    &self.transit_mount,
+                    &self.transit_key,
+                    signing_input.as_bytes(),
+                )
+                .await
+                .map_err(|e| SourceError::Upstream(format!("transit sign failed: {}", e)))?;
+
+            let jwt = format!("{}.{}", signing_input, jwt_sig_b64);
+
+            // 2. Call GitHub Access Tokens endpoint
+            let url = format!(
+                "{}/app/installations/{}/access_tokens",
+                self.api_base, self.installation_id
+            );
+
+            let body = json!({
+                "repositories": repos,
+                "permissions": {
+                    "metadata": "read",
+                    "contents": level,
+                    "pull_requests": level,
+                    "issues": level
+                }
+            });
+
+            let resp = self
+                .http_client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", jwt))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "credential-broker")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| SourceError::Upstream(format!("github request failed: {}", e)))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                let sanitized = sanitize_error(&err_text, &[&jwt]);
+                return Err(SourceError::Upstream(format!(
+                    "github access_tokens returned status {}: {}",
+                    status, sanitized
+                )));
+            }
+
+            let resp_json: serde_json::Value = resp.json().await.map_err(|e| {
+                SourceError::Upstream(format!("failed to parse github json: {}", e))
+            })?;
+
+            let token = resp_json
+                .get("token")
+                .and_then(|t| t.as_str())
+                .ok_or_else(|| SourceError::Upstream("missing 'token' in github response".into()))?
+                .to_string();
+
+            // Calculate expiration time (capped by requested ttl or GitHub default 1 hour)
+            let expires_at = if ttl_secs > 0 {
+                Some(now + ttl_secs)
+            } else {
+                Some(now + 3600)
+            };
+
+            Ok(MintedLease {
+                token: token.clone(),
+                expires_at,
+                upstream_handle: Some(token),
+                revocable: true,
+            })
+        })
+    }
+
+    fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>> {
+        Box::pin(async move {
+            let token = handle;
+
+            // Step 1: DELETE /installation/token
+            let delete_url = format!("{}/installation/token", self.api_base);
+            let resp = self
+                .http_client
+                .delete(&delete_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "credential-broker")
+                .send()
+                .await
+                .map_err(|e| {
+                    SourceError::RevokeFailed(format!("DELETE /installation/token failed: {}", e))
+                })?;
+
+            let status = resp.status();
+            // Accept 204 No Content or 401 Unauthorized (already revoked/expired)
+            if status != reqwest::StatusCode::NO_CONTENT
+                && status != reqwest::StatusCode::UNAUTHORIZED
+            {
+                let err_text = resp.text().await.unwrap_or_default();
+                let sanitized = sanitize_error(&err_text, &[token]);
+                return Err(SourceError::RevokeFailed(format!(
+                    "DELETE /installation/token returned status {}: {}",
+                    status, sanitized
+                )));
+            }
+
+            // Step 2: Verification Probe GET /installation/repositories
+            let probe_url = format!("{}/installation/repositories", self.api_base);
+            let probe_resp = self
+                .http_client
+                .get(&probe_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "credential-broker")
+                .send()
+                .await
+                .map_err(|e| {
+                    SourceError::Upstream(format!("revoke probe request failed: {}", e))
+                })?;
+
+            let probe_status = probe_resp.status();
+            if probe_status == reqwest::StatusCode::OK {
+                // Token still valid! Return Upstream error to trigger runner lockout
+                return Err(SourceError::Upstream(
+                    "revoke probe failed: token still valid".into(),
+                ));
+            }
+
+            if probe_status != reqwest::StatusCode::UNAUTHORIZED {
+                let err_text = probe_resp.text().await.unwrap_or_default();
+                let sanitized = sanitize_error(&err_text, &[token]);
+                return Err(SourceError::Upstream(format!(
+                    "revoke probe unexpected status {}: {}",
+                    probe_status, sanitized
+                )));
+            }
+
+            // Probe returned 401: token is dead!
+            Ok(())
+        })
+    }
+}
