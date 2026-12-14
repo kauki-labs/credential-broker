@@ -484,8 +484,8 @@ impl OpenBaoClient {
                 mount,
                 session,
             } => {
-                let now = tokio::time::Instant::now();
                 let mut guard = session.lock().await;
+                let now = tokio::time::Instant::now();
                 if let Some(s) = guard.as_ref() {
                     if now < s.refresh_at {
                         return Ok(s.token.clone());
@@ -511,12 +511,19 @@ impl OpenBaoClient {
         }
     }
 
-    async fn refresh_token_after_403(&self) -> Result<Zeroizing<String>, OpenBaoClientError> {
+    async fn refresh_token_after_403(
+        &self,
+        failed_token: &str,
+    ) -> Result<Zeroizing<String>, OpenBaoClientError> {
         match &self.auth {
             TokenState::Static(tok) => Ok(tok.clone()),
             TokenState::TokenFile { path, cached } => {
-                let new_tok = read_secure_token_file(path)?;
                 let mut guard = cached.lock().await;
+                // If another concurrent request already reloaded the token file and changed it, return it.
+                if guard.as_str() != failed_token {
+                    return Ok(guard.clone());
+                }
+                let new_tok = read_secure_token_file(path)?;
                 *guard = new_tok.clone();
                 Ok(new_tok)
             }
@@ -527,6 +534,12 @@ impl OpenBaoClient {
                 session,
             } => {
                 let mut guard = session.lock().await;
+                // If another concurrent request already logged in and acquired a new token, return it.
+                if let Some(s) = guard.as_ref() {
+                    if s.token.as_str() != failed_token {
+                        return Ok(s.token.clone());
+                    }
+                }
                 let jwt = read_k8s_jwt_file(jwt_file)?;
                 let (token, lease_duration) =
                     perform_k8s_login(&self.client, &self.base_url, mount, role, &jwt).await?;
@@ -579,7 +592,7 @@ impl OpenBaoClient {
         let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
             && !matches!(self.auth, TokenState::Static(_))
         {
-            let new_token = self.refresh_token_after_403().await?;
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
             self.client
                 .post(&url)
                 .header("X-Vault-Token", new_token.as_str())
@@ -667,7 +680,7 @@ impl OpenBaoClient {
         let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
             && !matches!(self.auth, TokenState::Static(_))
         {
-            let new_token = self.refresh_token_after_403().await?;
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
             self.client
                 .get(&url)
                 .header("X-Vault-Token", new_token.as_str())
@@ -729,7 +742,7 @@ impl OpenBaoClient {
         let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
             && !matches!(self.auth, TokenState::Static(_))
         {
-            let new_token = self.refresh_token_after_403().await?;
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
             self.client
                 .post(&url)
                 .header("X-Vault-Token", new_token.as_str())

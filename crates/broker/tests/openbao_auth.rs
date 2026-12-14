@@ -37,6 +37,7 @@ struct FakeOpenBaoAuthServer {
     #[allow(dead_code)]
     pub kv_read_count: Arc<AtomicUsize>,
     pub simulate_403_once: Arc<Mutex<bool>>,
+    pub simulate_403_for_token: Arc<Mutex<Option<String>>>,
     pub lease_duration_secs: Arc<AtomicUsize>,
     pub last_received_token: Arc<Mutex<Option<String>>>,
     pub last_received_jwt: Arc<Mutex<Option<String>>>,
@@ -53,6 +54,7 @@ impl FakeOpenBaoAuthServer {
         let login_count = Arc::new(AtomicUsize::new(0));
         let kv_read_count = Arc::new(AtomicUsize::new(0));
         let simulate_403_once = Arc::new(Mutex::new(false));
+        let simulate_403_for_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let lease_duration_secs = Arc::new(AtomicUsize::new(60));
         let last_received_token = Arc::new(Mutex::new(None));
         let last_received_jwt = Arc::new(Mutex::new(None));
@@ -64,6 +66,7 @@ impl FakeOpenBaoAuthServer {
         let lc = login_count.clone();
         let kvc = kv_read_count.clone();
         let s403 = simulate_403_once.clone();
+        let s403_tok = simulate_403_for_token.clone();
         let lds = lease_duration_secs.clone();
         let lrt = last_received_token.clone();
         let lrj = last_received_jwt.clone();
@@ -78,6 +81,7 @@ impl FakeOpenBaoAuthServer {
                         let lc = lc.clone();
                         let kvc = kvc.clone();
                         let s403 = s403.clone();
+                        let s403_tok = s403_tok.clone();
                         let lds = lds.clone();
                         let lrt = lrt.clone();
                         let lrj = lrj.clone();
@@ -89,6 +93,7 @@ impl FakeOpenBaoAuthServer {
                                 let lc = lc.clone();
                                 let kvc = kvc.clone();
                                 let s403 = s403.clone();
+                                let s403_tok = s403_tok.clone();
                                 let lds = lds.clone();
                                 let lrt = lrt.clone();
                                 let lrj = lrj.clone();
@@ -151,6 +156,17 @@ impl FakeOpenBaoAuthServer {
                                                 .unwrap());
                                         }
 
+                                        let s403_token_guard = s403_tok.lock().unwrap();
+                                        if let Some(target_token) = s403_token_guard.as_ref() {
+                                            if token.as_deref() == Some(target_token.as_str()) {
+                                                return Ok(Response::builder()
+                                                    .status(StatusCode::FORBIDDEN)
+                                                    .header("Content-Type", "application/json")
+                                                    .body(Full::new(Bytes::from(r#"{"errors":["permission denied for token"]}"#)))
+                                                    .unwrap());
+                                            }
+                                        }
+
                                         kvc.fetch_add(1, Ordering::SeqCst);
                                         let resp_body = json!({
                                             "data": {
@@ -189,6 +205,7 @@ impl FakeOpenBaoAuthServer {
             login_count,
             kv_read_count,
             simulate_403_once,
+            simulate_403_for_token,
             lease_duration_secs,
             last_received_token,
             last_received_jwt,
@@ -461,4 +478,60 @@ fn test_cli_mutually_exclusive_token_file_and_k8s_jwt() {
             "both token-file and k8s-jwt-file must be rejected by validation"
         );
     }
+}
+
+#[tokio::test]
+async fn test_concurrent_403_k8s_auth_deduplication() {
+    let server = FakeOpenBaoAuthServer::start().await;
+    server.lease_duration_secs.store(3600, Ordering::SeqCst);
+
+    let temp = TempDir::new().unwrap();
+    let jwt_path = temp.path().join("token");
+    std::fs::write(&jwt_path, "k8s-jwt-data").unwrap();
+
+    let client = Arc::new(
+        OpenBaoClientBuilder::new(format!("http://{}", server.addr))
+            .with_auth(OpenBaoAuth::Kubernetes {
+                jwt_file: jwt_path.clone(),
+                role: "broker-role".to_string(),
+                mount: "kubernetes".to_string(),
+            })
+            .build()
+            .await
+            .expect("build succeeds"),
+    );
+
+    // Initial startup login
+    assert_eq!(server.login_count.load(Ordering::SeqCst), 1);
+
+    // Invalidate the initial token ("k8s-client-token-1") on the server side so any requests
+    // presenting it will receive a 403.
+    *server.simulate_403_for_token.lock().unwrap() = Some("k8s-client-token-1".to_string());
+
+    // Launch 10 concurrent requests simultaneously.
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            client.kv_read("secret", "test").await
+        }));
+    }
+
+    for task in tasks {
+        let res = task.await.expect("task join");
+        assert!(
+            res.is_ok(),
+            "concurrent request should succeed after 403 refresh: {:?}",
+            res
+        );
+        let data = res.unwrap().unwrap();
+        assert_eq!(data["secret_value"], "hello-world");
+    }
+
+    // Exactly 2 logins total: 1 at startup + 1 for the deduplicated concurrent 403 recovery.
+    assert_eq!(
+        server.login_count.load(Ordering::SeqCst),
+        2,
+        "concurrent 403s must be deduplicated to a single login, avoiding a login storm"
+    );
 }
