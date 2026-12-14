@@ -2,7 +2,6 @@
 //! custom CA, resolve host override, and mutually exclusive CLI args.
 
 use std::{
-    fs::File,
     io::Write,
     net::SocketAddr,
     os::unix::fs::symlink,
@@ -26,10 +25,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
-use credential_broker::openbao::{
-    read_k8s_jwt_file, HostOverrideResolver, OpenBaoAuth, OpenBaoClient, OpenBaoClientBuilder,
-    OpenBaoClientError,
-};
+use credential_broker::openbao::{read_k8s_jwt_file, OpenBaoAuth, OpenBaoClientBuilder};
 
 // ============================================================================
 // Fake OpenBao Server for Auth, Token Refresh, and 403 Retry
@@ -38,6 +34,7 @@ use credential_broker::openbao::{
 struct FakeOpenBaoAuthServer {
     pub addr: SocketAddr,
     pub login_count: Arc<AtomicUsize>,
+    #[allow(dead_code)]
     pub kv_read_count: Arc<AtomicUsize>,
     pub simulate_403_once: Arc<Mutex<bool>>,
     pub lease_duration_secs: Arc<AtomicUsize>,
@@ -311,6 +308,7 @@ async fn test_token_file_403_reload_retry() {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(true)
             .write(true)
             .mode(0o600)
             .open(&token_path)
@@ -435,7 +433,7 @@ fn test_cli_mutually_exclusive_token_file_and_k8s_jwt() {
     use clap::Parser;
     use credential_broker::cli::Args;
 
-    let res = Args::try_parse_from(&[
+    let res = Args::try_parse_from([
         "credential-broker",
         "--policy",
         "policy.json",

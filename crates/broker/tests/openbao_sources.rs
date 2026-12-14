@@ -230,7 +230,10 @@ async fn handle_fake_github(
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let jwt = match auth_header.as_deref().and_then(|h| h.strip_prefix("Bearer ")) {
+        let jwt = match auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+        {
             Some(t) => t.to_string(),
             None => {
                 return Ok(Response::builder()

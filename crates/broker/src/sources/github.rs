@@ -203,7 +203,9 @@ impl CredentialSource for OpenBaoTransitGithub {
         // If omitted/null in scope_narrow => inherit rule's repos.
         // If present and empty ([]) => return Err(Denied::ScopeWidening).
         // If present and non-empty => every entry must be a valid repo name in rule's repos, else Err(Denied::ScopeWidening).
-        let repos_val = narrow_obj.get("repositories").or_else(|| narrow_obj.get("repos"));
+        let repos_val = narrow_obj
+            .get("repositories")
+            .or_else(|| narrow_obj.get("repos"));
         let narrowed_repos = match repos_val {
             None | Some(serde_json::Value::Null) => rule_repos.clone(),
             Some(val) => {
@@ -226,11 +228,15 @@ impl CredentialSource for OpenBaoTransitGithub {
         // Compute rule's effective per-key ceiling:
         // External App ceiling: metadata -> read only; contents, pull_requests, issues -> read or write.
         // If rule defines permissions, use those (with metadata: read); else derive from rule's write bool.
-        let mut rule_ceiling: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        let mut rule_ceiling: std::collections::BTreeMap<&str, &str> =
+            std::collections::BTreeMap::new();
         rule_ceiling.insert("metadata", "read");
 
         let rule_perms_opt = rule_scope.get("permissions").and_then(|p| p.as_object());
-        let rule_write_bool = rule_scope.get("write").and_then(|w| w.as_bool()).unwrap_or(false);
+        let rule_write_bool = rule_scope
+            .get("write")
+            .and_then(|w| w.as_bool())
+            .unwrap_or(false);
 
         if let Some(rule_perms) = rule_perms_opt {
             for &k in &["contents", "pull_requests", "issues"] {
@@ -258,7 +264,9 @@ impl CredentialSource for OpenBaoTransitGithub {
         }
 
         // If scope_narrow specifies permissions, every requested permission must be <= rule's effective ceiling.
-        let (effective_permissions_map, has_narrowed_permissions) = if let Some(perms_val) = narrow_obj.get("permissions") {
+        let (effective_permissions_map, has_narrowed_permissions) = if let Some(perms_val) =
+            narrow_obj.get("permissions")
+        {
             if perms_val.is_null() {
                 (None, false)
             } else {
@@ -301,11 +309,12 @@ impl CredentialSource for OpenBaoTransitGithub {
             result.insert("write".to_string(), json!(has_write));
             result.insert("permissions".to_string(), serde_json::Value::Object(map));
         } else {
-            let narrowed_write = if let Some(req_write) = narrow_obj.get("write").and_then(|w| w.as_bool()) {
-                req_write
-            } else {
-                rule_write_bool
-            };
+            let narrowed_write =
+                if let Some(req_write) = narrow_obj.get("write").and_then(|w| w.as_bool()) {
+                    req_write
+                } else {
+                    rule_write_bool
+                };
             result.insert("write".to_string(), json!(narrowed_write));
             if let Some(rule_perms) = rule_perms_opt {
                 let mut map = rule_perms.clone();
