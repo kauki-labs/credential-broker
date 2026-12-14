@@ -1,0 +1,131 @@
+//! Command-line argument definitions and validation.
+use std::path::PathBuf;
+
+use clap::Parser;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "credential-broker",
+    about = "SPIFFE mTLS Credential Broker for Mode B runner credentials"
+)]
+pub struct Args {
+    /// Bind address and port for the mTLS lease server
+    #[arg(long, env = "CRED_BROKER_LISTEN", default_value = "127.0.0.1:8443")]
+    pub listen: String,
+
+    /// Path to the JSON policy file
+    #[arg(long, env = "CRED_BROKER_POLICY")]
+    pub policy: PathBuf,
+
+    /// Path to server TLS certificate PEM
+    #[arg(long, env = "CRED_BROKER_TLS_CERT")]
+    pub tls_cert: PathBuf,
+
+    /// Path to server TLS private key PEM
+    #[arg(long, env = "CRED_BROKER_TLS_KEY")]
+    pub tls_key: PathBuf,
+
+    /// Path to client CA certificate PEM (trust root for runner certificates)
+    #[arg(long, env = "CRED_BROKER_CLIENT_CA")]
+    pub client_ca: PathBuf,
+
+    /// Path to append-only JSONL audit log
+    #[arg(long, env = "CRED_BROKER_AUDIT_LOG")]
+    pub audit_log: PathBuf,
+
+    /// OpenBao server base URL (e.g. http://127.0.0.1:8200)
+    #[arg(long, env = "BAO_ADDR")]
+    pub openbao_addr: Option<String>,
+
+    /// Path to 0600 file holding OpenBao token
+    #[arg(long, env = "BAO_TOKEN_FILE")]
+    pub openbao_token_file: Option<PathBuf>,
+
+    /// Path to projected Kubernetes ServiceAccount JWT file
+    #[arg(long, env = "BAO_K8S_JWT_FILE")]
+    pub openbao_k8s_jwt_file: Option<PathBuf>,
+
+    /// OpenBao Kubernetes auth role
+    #[arg(long, env = "BAO_K8S_ROLE")]
+    pub openbao_k8s_role: Option<String>,
+
+    /// OpenBao Kubernetes auth mount path
+    #[arg(long, env = "BAO_K8S_MOUNT", default_value = "kubernetes")]
+    pub openbao_k8s_mount: String,
+
+    /// Optional CA certificate PEM file for OpenBao
+    #[arg(long, env = "BAO_CACERT")]
+    pub openbao_ca_cert: Option<PathBuf>,
+
+    /// Optional DNS resolve host override for OpenBao
+    #[arg(long, env = "BAO_RESOLVE_HOST")]
+    pub openbao_resolve_host: Option<String>,
+
+    /// Mount path for OpenBao Transit engine
+    #[arg(long, env = "BAO_TRANSIT_MOUNT", default_value = "transit")]
+    pub openbao_transit_mount: String,
+
+    /// Mount path for OpenBao KV v2 engine
+    #[arg(long, env = "BAO_KV_MOUNT", default_value = "secret")]
+    pub openbao_kv_mount: String,
+
+    /// GitHub App ID (or client ID)
+    #[arg(long, env = "GH_APP_ID")]
+    pub github_app_id: Option<String>,
+
+    /// GitHub App Installation ID
+    #[arg(long, env = "GH_APP_INSTALLATION_ID")]
+    pub github_installation_id: Option<String>,
+
+    /// Transit key name for GitHub App RSA private key
+    #[arg(long, env = "GH_TRANSIT_KEY", default_value = "github-app-key")]
+    pub github_transit_key: String,
+
+    /// GitHub API base URL (overridable for testing)
+    #[arg(long, env = "GH_API_BASE", default_value = "https://api.github.com")]
+    pub github_api_base: String,
+
+    /// OpenRouter API base URL (overridable for testing)
+    #[arg(
+        long,
+        env = "OPENROUTER_API_BASE",
+        default_value = "https://openrouter.ai"
+    )]
+    pub openrouter_api_base: String,
+
+    /// KV path storing OpenRouter management key
+    #[arg(
+        long,
+        env = "OPENROUTER_KV_PATH",
+        default_value = "openrouter/management"
+    )]
+    pub openrouter_kv_path: String,
+
+    /// KV field holding OpenRouter management key
+    #[arg(long, env = "OPENROUTER_KV_FIELD", default_value = "key")]
+    pub openrouter_kv_field: String,
+
+    /// Required SPIFFE URI SAN prefix
+    #[arg(
+        long,
+        env = "SPIFFE_PREFIX",
+        default_value = "spiffe://kauki.xyz/runner/"
+    )]
+    pub spiffe_prefix: String,
+}
+
+impl Args {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.openbao_token_file.is_some() && self.openbao_k8s_jwt_file.is_some() {
+            return Err(
+                "cannot specify both --openbao-token-file and --openbao-k8s-jwt-file".into(),
+            );
+        }
+        if self.openbao_k8s_jwt_file.is_some() && self.openbao_k8s_role.is_none() {
+            return Err(
+                "--openbao-k8s-role is required when --openbao-k8s-jwt-file is specified".into(),
+            );
+        }
+        Ok(())
+    }
+}

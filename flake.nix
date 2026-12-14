@@ -11,11 +11,57 @@
         nixpkgs.lib.genAttrs [
           "x86_64-linux"
           "aarch64-linux"
-          "x86_64-darwin"
           "aarch64-darwin"
         ] (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = forAllSystems (pkgs: {
+        credential-broker = pkgs.rustPlatform.buildRustPackage {
+          pname = "credential-broker";
+          version = "0.0.0";
+          src = ./.;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+          ];
+          nativeCheckInputs = with pkgs; [
+            openbao
+          ];
+        };
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        container-image =
+          let
+            broker = pkgs.rustPlatform.buildRustPackage {
+              pname = "credential-broker";
+              version = "0.0.0";
+              src = ./.;
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+              };
+              nativeBuildInputs = with pkgs; [
+                pkg-config
+              ];
+              doCheck = false;
+            };
+          in
+          pkgs.dockerTools.buildLayeredImage {
+            name = "credential-broker";
+            tag = "latest";
+            contents = [
+              pkgs.cacert
+            ];
+            config = {
+              User = "65532:65532";
+              Entrypoint = [ "${broker}/bin/credential-broker" ];
+              Env = [
+                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+              ];
+            };
+          };
+      });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [

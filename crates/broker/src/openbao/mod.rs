@@ -2,5 +2,8 @@
 pub mod client;
 pub mod lease_store;
 
-pub use client::{read_secure_token_file, OpenBaoClient, OpenBaoClientError};
+pub use client::{
+    read_k8s_jwt_file, read_secure_token_file, HostOverrideResolver, OpenBaoAuth, OpenBaoClient,
+    OpenBaoClientBuilder, OpenBaoClientError,
+};
 pub use lease_store::OpenBaoKvLeaseStore;

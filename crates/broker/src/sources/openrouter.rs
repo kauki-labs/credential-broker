@@ -95,6 +95,15 @@ impl CredentialSource for OpenRouterLeaseSource {
             .as_object()
             .ok_or_else(|| PolicyError::Invalid("openrouter scope must be a JSON object".into()))?;
 
+        for key in obj.keys() {
+            if key != "limit" && key != "name" {
+                return Err(PolicyError::Invalid(format!(
+                    "unrecognized key '{}' in openrouter scope (allowed: 'limit', 'name')",
+                    key
+                )));
+            }
+        }
+
         if let Some(limit_val) = obj.get("limit") {
             let limit = limit_val.as_f64().ok_or_else(|| {
                 PolicyError::Invalid("openrouter 'limit' must be a number".into())
@@ -102,6 +111,14 @@ impl CredentialSource for OpenRouterLeaseSource {
             if limit <= 0.0 {
                 return Err(PolicyError::Invalid(
                     "openrouter 'limit' must be strictly positive".into(),
+                ));
+            }
+        }
+
+        if let Some(name_val) = obj.get("name") {
+            if !name_val.is_string() {
+                return Err(PolicyError::Invalid(
+                    "openrouter 'name' must be a string".into(),
                 ));
             }
         }
@@ -118,8 +135,23 @@ impl CredentialSource for OpenRouterLeaseSource {
             return Ok(rule_scope.clone());
         };
 
+        let narrow_obj = narrow.as_object().ok_or(Denied::ScopeWidening)?;
+        for key in narrow_obj.keys() {
+            if key != "limit" && key != "name" {
+                return Err(Denied::ScopeWidening);
+            }
+        }
+
         let rule_limit = rule_scope.get("limit").and_then(|v| v.as_f64());
-        let req_limit = narrow.get("limit").and_then(|v| v.as_f64());
+        let req_limit = if let Some(lv) = narrow.get("limit") {
+            let l = lv.as_f64().ok_or(Denied::ScopeWidening)?;
+            if l <= 0.0 {
+                return Err(Denied::ScopeWidening);
+            }
+            Some(l)
+        } else {
+            None
+        };
 
         if let (Some(rl), Some(ql)) = (rule_limit, req_limit) {
             if ql > rl {
@@ -133,8 +165,9 @@ impl CredentialSource for OpenRouterLeaseSource {
             if let Some(ql) = req_limit {
                 obj.insert("limit".into(), json!(ql));
             }
-            if let Some(name) = narrow.get("name").and_then(|n| n.as_str()) {
-                obj.insert("name".into(), json!(name));
+            if let Some(name) = narrow.get("name") {
+                let name_str = name.as_str().ok_or(Denied::ScopeWidening)?;
+                obj.insert("name".into(), json!(name_str));
             }
         }
         Ok(merged)

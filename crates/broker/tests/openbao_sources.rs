@@ -27,7 +27,7 @@ use credential_broker::{
     source::{LeaseStore, SourceRegistry},
     sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
 };
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -117,6 +117,7 @@ struct FakeGitHubServer {
     pub broken_revoke: Arc<AtomicBool>,
     pub echo_error_with_token: Arc<AtomicBool>,
     active_tokens: Arc<Mutex<HashSet<String>>>,
+    pub last_mint_body: Arc<Mutex<Option<serde_json::Value>>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -131,6 +132,7 @@ impl FakeGitHubServer {
         let broken_revoke = Arc::new(AtomicBool::new(false));
         let echo_error_with_token = Arc::new(AtomicBool::new(false));
         let active_tokens = Arc::new(Mutex::new(HashSet::new()));
+        let last_mint_body = Arc::new(Mutex::new(None));
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -140,6 +142,7 @@ impl FakeGitHubServer {
         let broken_revoke_c = broken_revoke.clone();
         let echo_error_c = echo_error_with_token.clone();
         let active_tokens_c = active_tokens.clone();
+        let last_mint_body_c = last_mint_body.clone();
 
         tokio::spawn(async move {
             loop {
@@ -153,6 +156,7 @@ impl FakeGitHubServer {
                         let broken = broken_revoke_c.clone();
                         let echo = echo_error_c.clone();
                         let tokens = active_tokens_c.clone();
+                        let mint_body = last_mint_body_c.clone();
 
                         tokio::spawn(async move {
                             let service = service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -163,8 +167,9 @@ impl FakeGitHubServer {
                                 let broken = broken.clone();
                                 let echo = echo.clone();
                                 let tokens = tokens.clone();
+                                let mint_body = mint_body.clone();
                                 async move {
-                                    handle_fake_github(req, pub_key, mint, revoke, gql, broken, echo, tokens).await
+                                    handle_fake_github(req, pub_key, mint, revoke, gql, broken, echo, tokens, mint_body).await
                                 }
                             });
 
@@ -186,6 +191,7 @@ impl FakeGitHubServer {
             broken_revoke,
             echo_error_with_token,
             active_tokens,
+            last_mint_body,
             shutdown_tx: Some(shutdown_tx),
         }
     }
@@ -209,6 +215,7 @@ async fn handle_fake_github(
     broken_revoke: Arc<AtomicBool>,
     echo_error: Arc<AtomicBool>,
     active_tokens: Arc<Mutex<HashSet<String>>>,
+    last_mint_body: Arc<Mutex<Option<serde_json::Value>>>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -221,9 +228,13 @@ async fn handle_fake_github(
         let auth_header = req
             .headers()
             .get("authorization")
-            .and_then(|v| v.to_str().ok());
-        let jwt = match auth_header.and_then(|h| h.strip_prefix("Bearer ")) {
-            Some(t) => t,
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let jwt = match auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+        {
+            Some(t) => t.to_string(),
             None => {
                 return Ok(Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
@@ -231,6 +242,10 @@ async fn handle_fake_github(
                     .unwrap());
             }
         };
+
+        let body_bytes = req.into_body().collect().await?.to_bytes();
+        let body_val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+        *last_mint_body.lock().unwrap() = Some(body_val);
 
         // Adversarial test: return error echoing JWT token
         if echo_error.load(Ordering::SeqCst) {
@@ -1693,5 +1708,373 @@ async fn test_adversarial_4_loose_or_symlink_token_file_refused() {
         err2_msg.contains("symlink"),
         "must reject symlink file: {}",
         err2_msg
+    );
+}
+
+#[tokio::test]
+async fn test_adversarial_openrouter_unrecognized_scope_keys_rejected_at_startup() {
+    let bao = OpenBaoTestHarness::setup().await;
+    let bao_client = Arc::new(
+        OpenBaoClient::from_token_file(&bao.server.address, &bao.token_file_path).unwrap(),
+    );
+    let or_source = Arc::new(OpenRouterLeaseSource::new(
+        "secret",
+        "openrouter/mgmt",
+        "key",
+        "https://openrouter.ai",
+        bao_client.clone(),
+    ));
+
+    let mut registry = SourceRegistry::new();
+    registry.register(or_source);
+
+    let policy = Policy::parse(
+        r#"{
+      "rules": [
+        {
+          "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+          "target": "openrouter.ai",
+          "source": "openrouter",
+          "scope": { "limit_usd": 5.0 },
+          "max_ttl_secs": 1800
+        }
+      ]
+    }"#,
+    )
+    .unwrap();
+
+    let err = registry.validate_policy(&policy).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("unrecognized key 'limit_usd'"),
+        "error must flag unrecognized key: {}",
+        err_msg
+    );
+}
+
+#[tokio::test]
+async fn test_adversarial_github_scope_narrowing_cases() {
+    let bao = OpenBaoTestHarness::setup().await;
+
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let pub_key = priv_key.to_public_key();
+    let pkcs1_der = pub_key.to_pkcs1_der().unwrap().as_bytes().to_vec();
+
+    bao.import_rsa_key_byok("github-app-key-adv-narrow", &priv_key)
+        .await;
+
+    let fake_gh = FakeGitHubServer::start(pkcs1_der).await;
+
+    let bao_client = Arc::new(
+        OpenBaoClient::from_token_file(&bao.server.address, &bao.token_file_path).unwrap(),
+    );
+    let gh_source = Arc::new(OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key-adv-narrow",
+        format!("http://{}", fake_gh.addr),
+        bao_client.clone(),
+    ));
+
+    let mut registry = SourceRegistry::new();
+    registry.register(gh_source);
+
+    let policy_str = r#"{
+      "rules": [
+        {
+          "spiffe_id": "spiffe://kauki.xyz/runner/readonly",
+          "target": "api.github.com",
+          "source": "github",
+          "scope": { "repos": ["sandy", "lib"], "write": false },
+          "max_ttl_secs": 3600
+        }
+      ]
+    }"#;
+    let policy = Policy::parse(policy_str).expect("valid policy");
+    registry.validate_policy(&policy).expect("validate policy");
+
+    let server_ca = Ca::new("test-server-ca");
+    let runners_ca = Ca::new("test-runners-ca");
+    let (server_cert, server_key) = server_ca.leaf(
+        Some("broker"),
+        vec![],
+        vec!["localhost"],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let tls = TlsMaterial {
+        server_cert_pem: server_cert,
+        server_key_pem: server_key,
+        client_ca_pem: runners_ca.cert.pem(),
+    };
+
+    let lease_store = Arc::new(OpenBaoKvLeaseStore::new(bao_client.clone(), "secret"));
+    let audit_sink = MemoryAuditSink::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker_addr = listener.local_addr().unwrap();
+
+    let store_for_server = lease_store.clone();
+    let audit_arc = Arc::new(audit_sink.clone());
+    tokio::spawn(async move {
+        let _ = serve(
+            listener,
+            &tls,
+            policy,
+            registry,
+            store_for_server,
+            audit_arc,
+        )
+        .await;
+    });
+
+    let broker = BrokerHarness {
+        addr: broker_addr,
+        server_ca_pem: server_ca.cert.pem(),
+        runners_ca,
+        audit_sink,
+        lease_store,
+    };
+
+    let (runner_cert, runner_key) = broker.runners_ca.leaf(
+        None,
+        vec!["spiffe://kauki.xyz/runner/readonly"],
+        vec![],
+        ExtendedKeyUsagePurpose::ClientAuth,
+    );
+
+    // Case 1: write: true on read-only rule -> 403
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": { "write": true }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+
+    // Case 2: contents: write on read-only rule -> 403
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": {
+                    "permissions": { "contents": "write" }
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+
+    // Case 3: administration: write (outside external App ceiling) -> 403
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": {
+                    "permissions": { "administration": "write" }
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+
+    // Case 4: repositories: [] -> 403
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": {
+                    "repositories": []
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+
+    // Case 5: unrecognized top-level key in scope_narrow -> 403
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": {
+                    "unknown_key": "injected"
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+}
+
+#[tokio::test]
+async fn test_positive_github_granular_permissions_narrowing() {
+    let bao = OpenBaoTestHarness::setup().await;
+
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let pub_key = priv_key.to_public_key();
+    let pkcs1_der = pub_key.to_pkcs1_der().unwrap().as_bytes().to_vec();
+
+    bao.import_rsa_key_byok("github-app-key-pos-narrow", &priv_key)
+        .await;
+
+    let fake_gh = FakeGitHubServer::start(pkcs1_der).await;
+
+    let bao_client = Arc::new(
+        OpenBaoClient::from_token_file(&bao.server.address, &bao.token_file_path).unwrap(),
+    );
+    let gh_source = Arc::new(OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key-pos-narrow",
+        format!("http://{}", fake_gh.addr),
+        bao_client.clone(),
+    ));
+
+    let mut registry = SourceRegistry::new();
+    registry.register(gh_source);
+
+    let policy_str = r#"{
+      "rules": [
+        {
+          "spiffe_id": "spiffe://kauki.xyz/runner/writer",
+          "target": "api.github.com",
+          "source": "github",
+          "scope": { "repos": ["sandy", "lib"], "write": true },
+          "max_ttl_secs": 3600
+        }
+      ]
+    }"#;
+    let policy = Policy::parse(policy_str).expect("valid policy");
+    registry.validate_policy(&policy).expect("validate policy");
+
+    let server_ca = Ca::new("test-server-ca");
+    let runners_ca = Ca::new("test-runners-ca");
+    let (server_cert, server_key) = server_ca.leaf(
+        Some("broker"),
+        vec![],
+        vec!["localhost"],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let tls = TlsMaterial {
+        server_cert_pem: server_cert,
+        server_key_pem: server_key,
+        client_ca_pem: runners_ca.cert.pem(),
+    };
+
+    let lease_store = Arc::new(OpenBaoKvLeaseStore::new(bao_client.clone(), "secret"));
+    let audit_sink = MemoryAuditSink::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker_addr = listener.local_addr().unwrap();
+
+    let store_for_server = lease_store.clone();
+    let audit_arc = Arc::new(audit_sink.clone());
+    tokio::spawn(async move {
+        let _ = serve(
+            listener,
+            &tls,
+            policy,
+            registry,
+            store_for_server,
+            audit_arc,
+        )
+        .await;
+    });
+
+    let broker = BrokerHarness {
+        addr: broker_addr,
+        server_ca_pem: server_ca.cert.pem(),
+        runners_ca,
+        audit_sink,
+        lease_store,
+    };
+
+    let (runner_cert, runner_key) = broker.runners_ca.leaf(
+        None,
+        vec!["spiffe://kauki.xyz/runner/writer"],
+        vec![],
+        ExtendedKeyUsagePurpose::ClientAuth,
+    );
+
+    // Runner narrows permissions to {"contents": "read", "issues": "read"}, omitting repositories
+    let (status, resp) = broker
+        .request(
+            Some((&runner_cert, &runner_key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "api.github.com",
+                "scope_narrow": {
+                    "permissions": {
+                        "contents": "read",
+                        "issues": "read"
+                    }
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(status, 201, "expected 201 Created: {:?}", resp);
+
+    // Verify exact permissions map sent to FakeGitHub
+    let last_body = fake_gh
+        .last_mint_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("fake_gh must have received mint request body");
+
+    // Inherited rule repos
+    assert_eq!(
+        last_body["repositories"],
+        json!(["sandy", "lib"]),
+        "omitted repositories in narrow must inherit rule repos"
+    );
+
+    // Exact narrowed permissions map with metadata: read included
+    assert_eq!(
+        last_body["permissions"],
+        json!({
+            "metadata": "read",
+            "contents": "read",
+            "issues": "read"
+        }),
+        "exact narrowed permissions map must be sent to GitHub"
     );
 }
