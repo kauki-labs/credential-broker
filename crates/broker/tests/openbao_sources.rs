@@ -1849,7 +1849,7 @@ async fn test_adversarial_github_scope_narrowing_cases() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": { "write": true }
+                "scope_narrow": { "write": true }
             })),
             None,
         )
@@ -1866,7 +1866,7 @@ async fn test_adversarial_github_scope_narrowing_cases() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": {
+                "scope_narrow": {
                     "permissions": { "contents": "write" }
                 }
             })),
@@ -1885,7 +1885,7 @@ async fn test_adversarial_github_scope_narrowing_cases() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": {
+                "scope_narrow": {
                     "permissions": { "administration": "write" }
                 }
             })),
@@ -1904,7 +1904,7 @@ async fn test_adversarial_github_scope_narrowing_cases() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": {
+                "scope_narrow": {
                     "repositories": []
                 }
             })),
@@ -1923,7 +1923,7 @@ async fn test_adversarial_github_scope_narrowing_cases() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": {
+                "scope_narrow": {
                     "unknown_key": "injected"
                 }
             })),
@@ -2035,7 +2035,7 @@ async fn test_positive_github_granular_permissions_narrowing() {
             "/v1/leases",
             Some(&json!({
                 "target": "api.github.com",
-                "scope": {
+                "scope_narrow": {
                     "permissions": {
                         "contents": "read",
                         "issues": "read"

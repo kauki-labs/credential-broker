@@ -144,6 +144,7 @@ fn generate_lease_id() -> String {
 struct CreateLeaseBody {
     target: String,
     ttl_secs: Option<u64>,
+    #[serde(alias = "scope")]
     scope_narrow: Option<serde_json::Value>,
 }
 

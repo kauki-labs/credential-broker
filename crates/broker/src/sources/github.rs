@@ -187,45 +187,141 @@ impl CredentialSource for OpenBaoTransitGithub {
             return Ok(rule_scope.clone());
         };
 
-        let rule_repos = parse_repos(rule_scope).unwrap_or_default();
-        let rule_repo_set: HashSet<String> = rule_repos.into_iter().collect();
-        let rule_write = rule_scope
-            .get("write")
-            .and_then(|w| w.as_bool())
-            .unwrap_or(false);
+        let narrow_obj = narrow.as_object().ok_or(Denied::ScopeWidening)?;
 
-        // Check repositories narrowing
-        let narrowed_repos = if let Some(req_repos) = parse_repos(narrow) {
-            if req_repos.is_empty() {
+        // Reject unrecognized top-level keys in scope_narrow (only repos, repositories, write, permissions allowed)
+        for key in narrow_obj.keys() {
+            if key != "repos" && key != "repositories" && key != "write" && key != "permissions" {
                 return Err(Denied::ScopeWidening);
             }
-            for r in &req_repos {
-                if !rule_repo_set.contains(r) {
-                    // Widening to a repo not permitted by rule
+        }
+
+        let rule_repos = parse_repos(rule_scope).unwrap_or_default();
+        let rule_repo_set: HashSet<String> = rule_repos.iter().cloned().collect();
+
+        // Repositories (or alias repos):
+        // If omitted/null in scope_narrow => inherit rule's repos.
+        // If present and empty ([]) => return Err(Denied::ScopeWidening).
+        // If present and non-empty => every entry must be a valid repo name in rule's repos, else Err(Denied::ScopeWidening).
+        let repos_val = narrow_obj.get("repositories").or_else(|| narrow_obj.get("repos"));
+        let narrowed_repos = match repos_val {
+            None | Some(serde_json::Value::Null) => rule_repos.clone(),
+            Some(val) => {
+                let arr = val.as_array().ok_or(Denied::ScopeWidening)?;
+                if arr.is_empty() {
                     return Err(Denied::ScopeWidening);
                 }
+                let mut list = Vec::new();
+                for item in arr {
+                    let r = item.as_str().ok_or(Denied::ScopeWidening)?;
+                    if !rule_repo_set.contains(r) {
+                        return Err(Denied::ScopeWidening);
+                    }
+                    list.push(r.to_string());
+                }
+                list
             }
-            req_repos
-        } else {
-            rule_repo_set.into_iter().collect()
         };
 
-        // Check write permission narrowing
-        let narrowed_write = if let Some(req_write) = narrow.get("write").and_then(|w| w.as_bool())
-        {
-            if !rule_write && req_write {
-                // Widening from read to write
+        // Compute rule's effective per-key ceiling:
+        // External App ceiling: metadata -> read only; contents, pull_requests, issues -> read or write.
+        // If rule defines permissions, use those (with metadata: read); else derive from rule's write bool.
+        let mut rule_ceiling: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        rule_ceiling.insert("metadata", "read");
+
+        let rule_perms_opt = rule_scope.get("permissions").and_then(|p| p.as_object());
+        let rule_write_bool = rule_scope.get("write").and_then(|w| w.as_bool()).unwrap_or(false);
+
+        if let Some(rule_perms) = rule_perms_opt {
+            for &k in &["contents", "pull_requests", "issues"] {
+                if let Some(v) = rule_perms.get(k).and_then(|v| v.as_str()) {
+                    rule_ceiling.insert(k, v);
+                } else {
+                    rule_ceiling.insert(k, "read");
+                }
+            }
+        } else {
+            let level = if rule_write_bool { "write" } else { "read" };
+            rule_ceiling.insert("contents", level);
+            rule_ceiling.insert("pull_requests", level);
+            rule_ceiling.insert("issues", level);
+        }
+
+        let rule_is_read_only = rule_ceiling.values().all(|&v| v == "read");
+
+        // If scope_narrow specifies write: true when rule is read-only => Err(Denied::ScopeWidening).
+        if let Some(req_write) = narrow_obj.get("write") {
+            let req_w = req_write.as_bool().ok_or(Denied::ScopeWidening)?;
+            if req_w && rule_is_read_only {
                 return Err(Denied::ScopeWidening);
             }
-            req_write
+        }
+
+        // If scope_narrow specifies permissions, every requested permission must be <= rule's effective ceiling.
+        let (effective_permissions_map, has_narrowed_permissions) = if let Some(perms_val) = narrow_obj.get("permissions") {
+            if perms_val.is_null() {
+                (None, false)
+            } else {
+                let perms_obj = perms_val.as_object().ok_or(Denied::ScopeWidening)?;
+                let mut map = serde_json::Map::new();
+                for (k, v) in perms_obj {
+                    let v_str = v.as_str().ok_or(Denied::ScopeWidening)?;
+                    match k.as_str() {
+                        "metadata" => {
+                            if v_str != "read" {
+                                return Err(Denied::ScopeWidening);
+                            }
+                        }
+                        "contents" | "pull_requests" | "issues" => {
+                            if v_str != "read" && v_str != "write" {
+                                return Err(Denied::ScopeWidening);
+                            }
+                            let ceiling = rule_ceiling.get(k.as_str()).copied().unwrap_or("read");
+                            if ceiling == "read" && v_str == "write" {
+                                return Err(Denied::ScopeWidening);
+                            }
+                        }
+                        _ => return Err(Denied::ScopeWidening),
+                    }
+                    map.insert(k.clone(), json!(v_str));
+                }
+                map.insert("metadata".to_string(), json!("read"));
+                (Some(map), true)
+            }
         } else {
-            rule_write
+            (None, false)
         };
 
-        Ok(json!({
-            "repos": narrowed_repos,
-            "write": narrowed_write,
-        }))
+        let mut result = serde_json::Map::new();
+        result.insert("repos".to_string(), json!(narrowed_repos));
+
+        if has_narrowed_permissions {
+            let map = effective_permissions_map.unwrap();
+            let has_write = map.values().any(|v| v == "write");
+            result.insert("write".to_string(), json!(has_write));
+            result.insert("permissions".to_string(), serde_json::Value::Object(map));
+        } else {
+            let narrowed_write = if let Some(req_write) = narrow_obj.get("write").and_then(|w| w.as_bool()) {
+                req_write
+            } else {
+                rule_write_bool
+            };
+            result.insert("write".to_string(), json!(narrowed_write));
+            if let Some(rule_perms) = rule_perms_opt {
+                let mut map = rule_perms.clone();
+                map.insert("metadata".to_string(), json!("read"));
+                if !narrowed_write {
+                    for (k, v) in map.iter_mut() {
+                        if k != "metadata" {
+                            *v = json!("read");
+                        }
+                    }
+                }
+                result.insert("permissions".to_string(), serde_json::Value::Object(map));
+            }
+        }
+
+        Ok(serde_json::Value::Object(result))
     }
 
     fn mint<'a>(
@@ -236,12 +332,25 @@ impl CredentialSource for OpenBaoTransitGithub {
         Box::pin(async move {
             let repos = parse_repos(scope)
                 .ok_or_else(|| SourceError::Upstream("missing repos in validated scope".into()))?;
-            let write = scope
-                .get("write")
-                .and_then(|w| w.as_bool())
-                .unwrap_or(false);
 
-            let level = if write { "write" } else { "read" };
+            let permissions_map: serde_json::Map<String, serde_json::Value> =
+                if let Some(perms) = scope.get("permissions").and_then(|p| p.as_object()) {
+                    let mut map = perms.clone();
+                    map.insert("metadata".to_string(), json!("read"));
+                    map
+                } else {
+                    let write = scope
+                        .get("write")
+                        .and_then(|w| w.as_bool())
+                        .unwrap_or(false);
+                    let level = if write { "write" } else { "read" };
+                    let mut map = serde_json::Map::new();
+                    map.insert("metadata".to_string(), json!("read"));
+                    map.insert("contents".to_string(), json!(level));
+                    map.insert("pull_requests".to_string(), json!(level));
+                    map.insert("issues".to_string(), json!(level));
+                    map
+                };
 
             // 1. Construct RS256 App JWT
             let now = SystemTime::now()
@@ -285,12 +394,7 @@ impl CredentialSource for OpenBaoTransitGithub {
 
             let body = json!({
                 "repositories": repos,
-                "permissions": {
-                    "metadata": "read",
-                    "contents": level,
-                    "pull_requests": level,
-                    "issues": level
-                }
+                "permissions": permissions_map,
             });
 
             let resp = self
