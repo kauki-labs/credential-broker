@@ -157,8 +157,8 @@
                 fi
 
                 skopeo copy \
-                  ''${TLS_VERIFY_ARGS[@]+''${TLS_VERIFY_ARGS[@]}} \
-                  ''${SKOPEO_EXTRA_ARGS[@]+''${SKOPEO_EXTRA_ARGS[@]}} \
+                  ''${TLS_VERIFY_ARGS[@]+"''${TLS_VERIFY_ARGS[@]}"} \
+                  ''${SKOPEO_EXTRA_ARGS[@]+"''${SKOPEO_EXTRA_ARGS[@]}"} \
                   "docker-archive:$IMAGE_ARCHIVE" \
                   "docker://$REGISTRY/credential-broker:$IMAGE_TAG" \
                   --digestfile "$DIGEST_FILE"
@@ -200,19 +200,19 @@
                   HELM_PUSH_ARGS+=("--insecure-skip-tls-verify")
                 fi
 
-                if [ ! -d charts/credential-broker ]; then
+                if [ ! -d "charts/credential-broker" ]; then
                   echo "ERROR: charts/credential-broker not found. Run from repository root." >&2
                   exit 1
                 fi
 
                 echo "Linting charts/credential-broker..." >&2
-                helm lint charts/credential-broker
+                helm lint "charts/credential-broker"
 
                 PKG_DIR="$(mktemp -d)"
                 trap 'rm -rf "$PKG_DIR"' EXIT
 
                 echo "Packaging charts/credential-broker..." >&2
-                helm package charts/credential-broker -d "$PKG_DIR"
+                helm package "charts/credential-broker" -d "$PKG_DIR"
 
                 PKG_FILE="$(find "$PKG_DIR" -name "*.tgz" -print -quit)"
                 if [ -z "$PKG_FILE" ] || [ ! -f "$PKG_FILE" ]; then
@@ -221,7 +221,7 @@
                 fi
 
                 echo "Pushing $PKG_FILE to oci://$REGISTRY/charts..." >&2
-                helm push ''${HELM_PUSH_ARGS[@]+''${HELM_PUSH_ARGS[@]}} "$PKG_FILE" "oci://$REGISTRY/charts"
+                helm push ''${HELM_PUSH_ARGS[@]+"''${HELM_PUSH_ARGS[@]}"} "$PKG_FILE" "oci://$REGISTRY/charts"
               '';
             }
           );

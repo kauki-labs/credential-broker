@@ -56,11 +56,17 @@ spec:
             - --openbao-kv-mount={{ .Values.openbao.kvMount }}
             - --github-transit-key={{ .Values.github.transitKey }}
             - --spiffe-prefix={{ .Values.spiffePrefix | default "spiffe://kauki.xyz/runner/" }}
+          {{- if or .Values.github.appId .Values.github.installationId }}
           env:
+            {{- if .Values.github.appId }}
             - name: GH_APP_ID
               value: {{ .Values.github.appId | quote }}
+            {{- end }}
+            {{- if .Values.github.installationId }}
             - name: GH_APP_INSTALLATION_ID
               value: {{ .Values.github.installationId | quote }}
+            {{- end }}
+          {{- end }}
           ports:
             - name: mtls
               containerPort: {{ .Values.service.port }}
