@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "credential-broker.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "credential-broker.labels" . | nindent 4 }}
+data:
+  policy.json: |
+{{- if typeIs "string" .Values.policyJson }}
+{{ .Values.policyJson | nindent 4 }}
+{{- else }}
+{{ .Values.policyJson | toJson | nindent 4 }}
+{{- end }}
+  client-ca.crt: |
+{{ .Values.clientCaPem | nindent 4 }}

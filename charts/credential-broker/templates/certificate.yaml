@@ -1,0 +1,22 @@
+{{- if .Values.tls.certManager.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .Values.tls.secretName | default "broker-tls" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "credential-broker.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  secretName: {{ .Values.tls.secretName | default "broker-tls" }}
+  issuerRef:
+    name: {{ .Values.tls.certManager.issuerRef.name | default "letsencrypt-dns" }}
+    kind: {{ .Values.tls.certManager.issuerRef.kind | default "ClusterIssuer" }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  commonName: {{ index .Values.tls.certManager.dnsNames 0 | default "broker.apps.int.kauki.xyz" }}
+  dnsNames:
+    {{- toYaml .Values.tls.certManager.dnsNames | nindent 4 }}
+{{- end }}

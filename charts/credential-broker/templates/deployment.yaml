@@ -1,0 +1,112 @@
+{{- $digest := required "image.digest (sha256:...) is required" .Values.image.digest -}}
+{{- if not (hasPrefix "sha256:" $digest) -}}
+{{- fail "image.digest (sha256:...) is required" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "credential-broker.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "credential-broker.labels" . | nindent 4 }}
+  annotations:
+    secret.reloader.stakater.com/reload: {{ .Values.tls.secretName | default "broker-tls" | quote }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "credential-broker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "credential-broker.selectorLabels" . | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      serviceAccountName: {{ include "credential-broker.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: credential-broker
+          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          args:
+            - --listen=0.0.0.0:{{ .Values.service.port }}
+            - --policy=/etc/credential-broker/policy.json
+            - --tls-cert=/tls/tls.crt
+            - --tls-key=/tls/tls.key
+            - --client-ca=/etc/credential-broker/client-ca.crt
+            - --audit-log=/var/log/credential-broker/audit.jsonl
+            - --openbao-addr={{ .Values.openbao.addr }}
+            {{- if .Values.openbao.resolveHost }}
+            - --openbao-resolve-host={{ .Values.openbao.resolveHost }}
+            {{- end }}
+            - --openbao-k8s-jwt-file={{ .Values.openbao.k8sJwtPath | default "/var/run/secrets/openbao/token" }}
+            - --openbao-k8s-role={{ .Values.openbao.k8sRole }}
+            {{- if .Values.openbao.k8sMount }}
+            - --openbao-k8s-mount={{ .Values.openbao.k8sMount }}
+            {{- end }}
+            - --openbao-transit-mount={{ .Values.openbao.transitMount }}
+            - --openbao-kv-mount={{ .Values.openbao.kvMount }}
+            - --github-transit-key={{ .Values.github.transitKey }}
+            - --spiffe-prefix={{ .Values.spiffePrefix | default "spiffe://kauki.xyz/runner/" }}
+          env:
+            - name: GH_APP_ID
+              value: {{ .Values.github.appId | quote }}
+            - name: GH_APP_INSTALLATION_ID
+              value: {{ .Values.github.installationId | quote }}
+          ports:
+            - name: mtls
+              containerPort: {{ .Values.service.port }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: mtls
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: mtls
+            periodSeconds: 20
+          volumeMounts:
+            - name: config
+              mountPath: /etc/credential-broker
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: openbao-token
+              mountPath: /var/run/secrets/openbao
+              readOnly: true
+            - name: audit
+              mountPath: /var/log/credential-broker
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "credential-broker.fullname" . }}-config
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName | default "broker-tls" }}
+            defaultMode: 0440
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.openbao.k8sAudience | default "openbao" }}
+                  expirationSeconds: 3600
+                  path: token
+        - name: audit
+          emptyDir:
+            sizeLimit: 32Mi

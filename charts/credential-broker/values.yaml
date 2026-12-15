@@ -1,0 +1,103 @@
+# Default values for credential-broker.
+
+image:
+  repository: registry.apps.int.kauki.xyz/credential-broker
+  # digest must be an immutable @sha256:... reference. Mutable tags are forbidden (INV-4).
+  digest: ""
+
+replicas: 0
+
+service:
+  port: 8443
+  loadBalancerIP: "192.168.1.247"
+
+tls:
+  secretName: "broker-tls"
+  certManager:
+    enabled: true
+    issuerRef:
+      name: "letsencrypt-dns"
+      kind: "ClusterIssuer"
+    dnsNames:
+      - "broker.apps.int.kauki.xyz"
+
+openbao:
+  addr: "https://openbao.apps.int.kauki.xyz:8200"
+  resolveHost: "openbao.openbao.svc"
+  k8sRole: "credential-broker"
+  k8sMount: "kubernetes"
+  k8sJwtPath: "/var/run/secrets/openbao/token"
+  k8sAudience: "openbao"
+  transitMount: "transit"
+  kvMount: "broker"
+
+github:
+  appId: ""
+  installationId: ""
+  transitKey: "github-app-external"
+
+spiffePrefix: "spiffe://kauki.xyz/runner/"
+
+policyJson: |
+  {
+    "rules": [
+      {
+        "spiffe_id": "spiffe://kauki.xyz/runner/ws01-pilot",
+        "target": "api.github.com",
+        "source": "github",
+        "scope": {
+          "repos": ["sandy", "xmpp-agent-tools", "credential-broker"],
+          "write": true
+        },
+        "max_ttl_secs": 3600
+      },
+      {
+        "spiffe_id": "spiffe://kauki.xyz/runner/ws01-pilot",
+        "target": "openrouter.ai",
+        "source": "openrouter",
+        "scope": {
+          "limit": 5.0
+        },
+        "max_ttl_secs": 3600
+      }
+    ]
+  }
+
+clientCaPem: |
+  # Placeholder: populate with the public offline root CA PEM once pki_int is signed.
+  # The broker uses this CA certificate to authenticate runner mTLS client certificates (SPIFFE URI SAN).
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+limitRange:
+  enabled: true
+  name: default-limits
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 25m
+        memory: 32Mi
+      default:
+        memory: 128Mi
+      max:
+        memory: 512Mi
+
+resourceQuota:
+  enabled: true
+  name: namespace-quota
+  hard:
+    requests.memory: 512Mi
+    limits.memory: 1Gi
+    pods: "6"
+
+serviceAccount:
+  create: true
+  name: "credential-broker"
+
+nameOverride: ""
+fullnameOverride: "credential-broker"
