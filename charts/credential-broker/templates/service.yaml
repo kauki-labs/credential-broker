@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "credential-broker.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "credential-broker.labels" . | nindent 4 }}
+  {{- if .Values.service.loadBalancerIP }}
+  annotations:
+    kube-vip.io/loadbalancerIPs: {{ .Values.service.loadBalancerIP | quote }}
+  {{- end }}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    {{- include "credential-broker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: mtls
+      port: {{ .Values.service.port }}
+      targetPort: mtls
