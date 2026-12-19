@@ -1,29 +1,33 @@
 # Default values for credential-broker.
 
 image:
-  repository: registry.apps.int.kauki.xyz/credential-broker
-  # digest must be an immutable @sha256:... reference. Mutable tags are forbidden (INV-4).
+  # Container image repository for credential-broker (required).
+  repository: ""
+  # Immutable image digest matching ^sha256:[0-9a-f]{64}$ (required; mutable tags are refused).
   digest: ""
 
 replicas: 0
 
 service:
+  type: LoadBalancer
   port: 8443
-  loadBalancerIP: "192.168.1.247"
+  # Optional static LoadBalancer IP (sets kube-vip.io/loadbalancerIPs annotation when non-empty).
+  loadBalancerIP: ""
 
 tls:
   secretName: "broker-tls"
   certManager:
-    enabled: true
+    enabled: false
     issuerRef:
-      name: "letsencrypt-dns"
+      name: ""
       kind: "ClusterIssuer"
-    dnsNames:
-      - "broker.apps.int.kauki.xyz"
+    dnsNames: []
 
 openbao:
-  addr: "https://openbao.apps.int.kauki.xyz:8200"
-  resolveHost: "openbao.openbao.svc"
+  # OpenBao / Vault base URL reachable from the broker pod (required, e.g. https://openbao.example.internal:8200).
+  addr: ""
+  # Optional in-cluster DNS override for TLS SNI / DNS resolution (e.g. openbao.openbao.svc).
+  resolveHost: ""
   k8sRole: "credential-broker"
   k8sMount: "kubernetes"
   k8sJwtPath: "/var/run/secrets/openbao/token"
@@ -34,29 +38,21 @@ openbao:
 github:
   appId: ""
   installationId: ""
-  transitKey: "github-app-external"
+  transitKey: "github-app"
 
-spiffePrefix: "spiffe://kauki.xyz/runner/"
+# Required SPIFFE ID prefix allowed to authenticate over mTLS (e.g. spiffe://example.org/runner/).
+spiffePrefix: ""
 
 policyJson: |
   {
     "rules": [
       {
-        "spiffe_id": "spiffe://kauki.xyz/runner/ws01-pilot",
+        "spiffe_id": "spiffe://example.org/runner/example",
         "target": "api.github.com",
         "source": "github",
         "scope": {
-          "repos": ["sandy", "xmpp-agent-tools", "credential-broker"],
-          "write": true
-        },
-        "max_ttl_secs": 3600
-      },
-      {
-        "spiffe_id": "spiffe://kauki.xyz/runner/ws01-pilot",
-        "target": "openrouter.ai",
-        "source": "openrouter",
-        "scope": {
-          "limit": 5.0
+          "repos": ["example-repo"],
+          "write": false
         },
         "max_ttl_secs": 3600
       }
@@ -64,8 +60,7 @@ policyJson: |
   }
 
 clientCaPem: |
-  # Placeholder: populate with the public offline root CA PEM once pki_int is signed.
-  # The broker uses this CA certificate to authenticate runner mTLS client certificates (SPIFFE URI SAN).
+  # Populate with the public PEM certificate of the CA that issues runner mTLS client certificates.
 
 resources:
   requests:

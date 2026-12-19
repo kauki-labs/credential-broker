@@ -65,6 +65,55 @@ jobs:
             experimental-features = nix-command flakes
       - name: Lint the shell scripts and run the offline suites
         run: nix run .#tests
+  chart:
+    name: Helm chart and Pages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Install pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc
+      - name: Lint and test credential-broker Helm chart
+        run: |
+          set -euo pipefail
+          helm lint charts/credential-broker
+          DIGEST="sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          # Positive render with required generic values
+          helm template cb charts/credential-broker \
+            --set image.repository=registry.example.com/credential-broker \
+            --set image.digest="${DIGEST}" \
+            --set openbao.addr=https://openbao.example.internal:8200 \
+            --set spiffePrefix=spiffe://example.org/runner/ >/dev/null
+          # Adversarial: missing image.repository must fail
+          if helm template cb charts/credential-broker --set image.digest="${DIGEST}" --set openbao.addr=https://openbao.example.internal:8200 --set spiffePrefix=spiffe://example.org/runner/ >/dev/null 2>&1; then
+            echo "FAIL: missing image.repository was accepted" >&2; exit 1
+          fi
+          # Adversarial: mutable tag must fail
+          if helm template cb charts/credential-broker --set image.repository=registry.example.com/credential-broker --set image.digest=latest --set openbao.addr=https://openbao.example.internal:8200 --set spiffePrefix=spiffe://example.org/runner/ >/dev/null 2>&1; then
+            echo "FAIL: mutable image.digest was accepted" >&2; exit 1
+          fi
+          # Adversarial: missing spiffePrefix must fail
+          if helm template cb charts/credential-broker --set image.repository=registry.example.com/credential-broker --set image.digest="${DIGEST}" --set openbao.addr=https://openbao.example.internal:8200 >/dev/null 2>&1; then
+            echo "FAIL: missing spiffePrefix was accepted" >&2; exit 1
+          fi
+          # Adversarial: certManager enabled without issuerRef.name or dnsNames must fail
+          if helm template cb charts/credential-broker --set image.repository=registry.example.com/credential-broker --set image.digest="${DIGEST}" --set openbao.addr=https://openbao.example.internal:8200 --set spiffePrefix=spiffe://example.org/runner/ --set tls.certManager.enabled=true >/dev/null 2>&1; then
+            echo "FAIL: certManager enabled without issuer/dnsNames was accepted" >&2; exit 1
+          fi
+      - name: Test Pages builder
+        run: python3 scripts/test_build_pages.py -v
   # Single aggregate merge gate: green only if every other job in this run succeeded. Mark THIS
   # one as the required check in the ruleset, so adding or renaming a job never needs a ruleset
   # change. validate-pr-title only runs on pull_request, so it may skip on merge_group.
@@ -75,6 +124,7 @@ jobs:
       - validate-pr-title
       - docs
       - minter
+      - chart
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
