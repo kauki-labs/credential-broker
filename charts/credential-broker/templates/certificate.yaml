@@ -1,4 +1,8 @@
 {{- if .Values.tls.certManager.enabled }}
+{{- $issuerName := required "tls.certManager.issuerRef.name is required when tls.certManager.enabled=true" .Values.tls.certManager.issuerRef.name -}}
+{{- if not .Values.tls.certManager.dnsNames -}}
+{{- fail "tls.certManager.dnsNames must be non-empty when tls.certManager.enabled=true" -}}
+{{- end }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -11,12 +15,12 @@ metadata:
 spec:
   secretName: {{ .Values.tls.secretName | default "broker-tls" }}
   issuerRef:
-    name: {{ .Values.tls.certManager.issuerRef.name | default "letsencrypt-dns" }}
+    name: {{ $issuerName }}
     kind: {{ .Values.tls.certManager.issuerRef.kind | default "ClusterIssuer" }}
   privateKey:
     algorithm: ECDSA
     size: 256
-  commonName: {{ index .Values.tls.certManager.dnsNames 0 | default "broker.apps.int.kauki.xyz" }}
+  commonName: {{ index .Values.tls.certManager.dnsNames 0 }}
   dnsNames:
     {{- toYaml .Values.tls.certManager.dnsNames | nindent 4 }}
 {{- end }}

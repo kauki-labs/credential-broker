@@ -1,7 +1,10 @@
+{{- $repo := required "image.repository is required" .Values.image.repository -}}
 {{- $digest := required "image.digest (sha256:...) is required" .Values.image.digest -}}
-{{- if not (hasPrefix "sha256:" $digest) -}}
-{{- fail "image.digest (sha256:...) is required" -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
+{{- fail "image.digest must match ^sha256:[0-9a-f]{64}$" -}}
 {{- end -}}
+{{- $openbaoAddr := required "openbao.addr is required" .Values.openbao.addr -}}
+{{- $spiffePrefix := required "spiffePrefix is required (e.g. spiffe://example.org/runner/)" .Values.spiffePrefix -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -35,7 +38,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: credential-broker
-          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          image: "{{ $repo }}@{{ $digest }}"
           args:
             - --listen=0.0.0.0:{{ .Values.service.port }}
             - --policy=/etc/credential-broker/policy.json
@@ -43,7 +46,7 @@ spec:
             - --tls-key=/tls/tls.key
             - --client-ca=/etc/credential-broker/client-ca.crt
             - --audit-log=/var/log/credential-broker/audit.jsonl
-            - --openbao-addr={{ .Values.openbao.addr }}
+            - --openbao-addr={{ $openbaoAddr }}
             {{- if .Values.openbao.resolveHost }}
             - --openbao-resolve-host={{ .Values.openbao.resolveHost }}
             {{- end }}
@@ -55,7 +58,7 @@ spec:
             - --openbao-transit-mount={{ .Values.openbao.transitMount }}
             - --openbao-kv-mount={{ .Values.openbao.kvMount }}
             - --github-transit-key={{ .Values.github.transitKey }}
-            - --spiffe-prefix={{ .Values.spiffePrefix | default "spiffe://kauki.xyz/runner/" }}
+            - --spiffe-prefix={{ $spiffePrefix }}
           {{- if or .Values.github.appId .Values.github.installationId }}
           env:
             {{- if .Values.github.appId }}
