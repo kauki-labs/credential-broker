@@ -58,6 +58,10 @@
               Env = [
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];
+              Labels = {
+                "org.opencontainers.image.source" = "https://github.com/kauki-labs/credential-broker";
+                "org.opencontainers.image.description" = "Short-lived credential broker for sandboxed runners";
+              };
             };
           };
       });
