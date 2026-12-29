@@ -29,6 +29,10 @@
           nativeCheckInputs = with pkgs; [
             openbao
           ];
+          # The sandbox has no CA store; rustls-platform-verifier fails the client build without one.
+          preCheck = ''
+            export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          '';
         };
       } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         container-image =
