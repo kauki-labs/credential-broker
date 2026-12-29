@@ -619,3 +619,38 @@ pub async fn serve_with_prefix(
         });
     }
 }
+
+#[cfg(test)]
+mod spiffe_san {
+    use rcgen::{CertificateParams, KeyPair, SanType};
+
+    use super::*;
+
+    fn cert_with_uri(uri: &str) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+        params
+            .subject_alt_names
+            .push(SanType::URI(uri.to_string().try_into().expect("ia5 uri")));
+        let key = KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("self sign").der().clone()
+    }
+
+    #[test]
+    fn extract_spiffe_identity_should_identify_when_uri_is_plain() {
+        let cert = cert_with_uri("spiffe://kauki.xyz/runner/a");
+        assert_eq!(
+            extract_spiffe_identity(&cert, DEFAULT_SPIFFE_PREFIX),
+            SpiffeAuthResult::Identified("spiffe://kauki.xyz/runner/a".into())
+        );
+    }
+
+    /// `spiffe://…/a\0dev` with no profile would hash to the lockout key of `…/a` with profile `dev`.
+    #[test]
+    fn extract_spiffe_identity_should_refuse_when_uri_contains_nul() {
+        let cert = cert_with_uri("spiffe://kauki.xyz/runner/a\0dev");
+        assert_eq!(
+            extract_spiffe_identity(&cert, DEFAULT_SPIFFE_PREFIX),
+            SpiffeAuthResult::InvalidCert
+        );
+    }
+}
