@@ -161,10 +161,7 @@ mod check_order {
         let mut revoked = record(Some("dev"));
         revoked.revoked = true;
         let store = stored(revoked).await;
-        store
-            .mark_runner_locked(&lockout_subject(OTHER, Some("dev")))
-            .await
-            .expect("lock");
+        store.mark_runner_locked(OTHER).await.expect("lock");
         let verdict = revalidate(&policy(POLICY), &store, OTHER, "lease-1", NOW).await;
         assert_eq!(verdict.expect("store"), Verdict::NotFound);
     }
@@ -174,10 +171,7 @@ mod check_order {
         let mut revoked = record(Some("dev"));
         revoked.revoked = true;
         let store = stored(revoked).await;
-        store
-            .mark_runner_locked(&lockout_subject(PILOT, Some("dev")))
-            .await
-            .expect("lock");
+        store.mark_runner_locked(PILOT).await.expect("lock");
         let verdict = revalidate(&policy(POLICY), &store, PILOT, "lease-1", NOW).await;
         assert_eq!(verdict.expect("store"), Verdict::Gone);
 
@@ -188,24 +182,26 @@ mod check_order {
     }
 
     #[tokio::test]
-    async fn revalidate_should_be_locked_before_policy_when_lease_profile_is_locked() {
+    async fn revalidate_should_be_locked_before_policy_when_runner_is_locked() {
         let store = stored(record(Some("dev"))).await;
-        store
-            .mark_runner_locked(&lockout_subject(PILOT, Some("dev")))
-            .await
-            .expect("lock");
+        store.mark_runner_locked(PILOT).await.expect("lock");
         let verdict = revalidate(&policy(NO_PILOT), &store, PILOT, "lease-1", NOW).await;
         assert_eq!(verdict.expect("store"), Verdict::RunnerLocked);
     }
 
+    /// The key is the bare SPIFFE id, so a lock from before profiles existed covers a profiled lease.
     #[tokio::test]
-    async fn revalidate_should_ignore_other_profile_lock_and_deny_when_rule_removed() {
+    async fn revalidate_should_be_locked_when_profiled_lease_meets_bare_identity_lock() {
         let store = stored(record(Some("dev"))).await;
-        store
-            .mark_runner_locked(&lockout_subject(PILOT, Some("ci")))
-            .await
-            .expect("lock");
         store.mark_runner_locked(PILOT).await.expect("legacy lock");
+        let verdict = revalidate(&policy(POLICY), &store, PILOT, "lease-1", NOW).await;
+        assert_eq!(verdict.expect("store"), Verdict::RunnerLocked);
+    }
+
+    #[tokio::test]
+    async fn revalidate_should_ignore_other_runner_lock_and_deny_when_rule_removed() {
+        let store = stored(record(Some("dev"))).await;
+        store.mark_runner_locked(OTHER).await.expect("lock");
         let verdict = revalidate(&policy(POLICY), &store, PILOT, "lease-1", NOW).await;
         assert!(matches!(verdict, Ok(Verdict::Active(_))));
         let verdict = revalidate(&policy(NO_PILOT), &store, PILOT, "lease-1", NOW).await;
@@ -213,7 +209,7 @@ mod check_order {
     }
 
     #[tokio::test]
-    async fn revalidate_should_use_legacy_key_when_lease_has_no_profile() {
+    async fn revalidate_should_be_locked_when_lease_has_no_profile() {
         let store = stored(record(None)).await;
         store.mark_runner_locked(PILOT).await.expect("legacy lock");
         let verdict = revalidate(&policy(POLICY), &store, PILOT, "lease-1", NOW).await;
@@ -268,12 +264,5 @@ mod check_order {
         rec.upstream_handle = Some("ghs_secret_handle".into());
         let rendered = format!("{rec:?} {:?}", Verdict::Active(rec.clone()));
         assert!(!rendered.contains("ghs_secret_handle"), "{rendered}");
-    }
-
-    #[test]
-    fn lockout_subject_should_map_empty_profile_to_bare_spiffe_id() {
-        assert_eq!(lockout_subject(PILOT, None), PILOT);
-        assert_eq!(lockout_subject(PILOT, Some("")), PILOT);
-        assert_eq!(lockout_subject(PILOT, Some("dev")), format!("{PILOT}\0dev"));
     }
 }

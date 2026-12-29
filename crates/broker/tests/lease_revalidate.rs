@@ -1,5 +1,5 @@
 //! Acceptance tests for Block 2 (proxy credential injection): `GET /v1/leases/{id}` revalidation
-//! without an upstream call, `supersedes` on `POST /v1/leases`, and the per-profile lockout key.
+//! without an upstream call, `supersedes` on `POST /v1/leases`, and the per-runner lockout key.
 use std::{
     io,
     sync::{
@@ -15,7 +15,7 @@ use credential_broker::{
     server::{serve, TlsMaterial},
     source::{
         validate_repo_write_narrowing, BoxFuture, CredentialSource, InMemoryLeaseStore,
-        MintedLease, SourceError, SourceRegistry,
+        LeaseStore, MintedLease, SourceError, SourceRegistry,
     },
 };
 use rcgen::{
@@ -434,14 +434,22 @@ async fn test_positive_supersede_releases_old_lease_once() {
     assert_eq!(broker.revalidate(&pilot, &new_id).await.0, 200);
 }
 
+/// The profile is caller-asserted, so a lock under one profile stops the runner for every profile.
 #[tokio::test]
-async fn test_positive_lockout_isolates_profiles() {
+async fn test_positive_lockout_covers_every_profile_of_the_runner() {
     let pki = Pki::new();
     let upstream = FakeUpstream::new();
     let store = InMemoryLeaseStore::new();
     let broker = Broker::start(&pki, POLICY, &upstream, &store).await;
     let pilot = pki.runner(PILOT);
+    let runner_b = pki.runner(RUNNER_B);
 
+    let (_, b_before) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "profile-b"}),
+        )
+        .await;
     let (_, a) = broker
         .mint(
             &pilot,
@@ -458,30 +466,60 @@ async fn test_positive_lockout_isolates_profiles() {
     assert_eq!(status, 201);
     upstream.fail_revoke.store(false, Ordering::SeqCst);
 
-    let (status, resp) = broker
-        .mint(
-            &pilot,
-            json!({"target": "api.github.com", "profile": "profile-b"}),
-        )
-        .await;
-    assert_eq!(
-        status, 201,
-        "profile B on the same identity must still mint: {resp}"
-    );
+    for body in [
+        json!({"target": "api.github.com", "profile": "profile-a"}),
+        json!({"target": "api.github.com", "profile": "profile-b"}),
+        json!({"target": "api.github.com", "profile": ""}),
+        json!({"target": "api.github.com"}),
+    ] {
+        let (status, resp) = broker.mint(&pilot, body.clone()).await;
+        assert_eq!(status, 403, "{body}: {resp}");
+        assert_eq!(resp["error"], "runner-locked", "{body}");
+    }
+
+    let (status, resp) = broker.revalidate(&pilot, &lease_id(&b_before)).await;
+    assert_eq!(status, 403, "a profile-b lease from before the lock: {resp}");
+    assert_eq!(resp["reason"], "runner-locked");
 
     let (status, resp) = broker
-        .mint(&pilot, json!({"target": "api.github.com"}))
-        .await;
-    assert_eq!(status, 201, "the empty profile is a separate key: {resp}");
-
-    let (status, resp) = broker
         .mint(
-            &pilot,
+            &runner_b,
             json!({"target": "api.github.com", "profile": "profile-a"}),
         )
         .await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 201, "another runner is unaffected: {resp}");
+}
+
+/// A lock written before this deploy (`sha256(spiffe_id)`, no profile) still blocks every profile.
+#[tokio::test]
+async fn test_positive_legacy_lock_blocks_profiled_requests() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Broker::start(&pki, POLICY, &upstream, &store).await;
+    let pilot = pki.runner(PILOT);
+
+    let (_, minted) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    // Seeded on the store directly: no broker flow models a lock from the previous release.
+    store.mark_runner_locked(PILOT).await.expect("legacy lock");
+
+    let (status, resp) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    assert_eq!(status, 403, "{resp}");
     assert_eq!(resp["error"], "runner-locked");
+    let (status, resp) = broker.revalidate(&pilot, &lease_id(&minted)).await;
+    assert_eq!(status, 403, "{resp}");
+    assert_eq!(resp["reason"], "runner-locked");
+    assert_eq!(upstream.calls(), (1, 0), "no mint after the lock");
 }
 
 // ----------------------------------------------------------------------------
@@ -594,7 +632,7 @@ async fn test_adversarial_supersede_with_wrong_profile_is_400_and_old_untouched(
 }
 
 #[tokio::test]
-async fn test_adversarial_failed_old_release_locks_profile_and_still_returns_new_lease() {
+async fn test_adversarial_failed_old_release_locks_runner_and_still_returns_new_lease() {
     let pki = Pki::new();
     let upstream = FakeUpstream::new();
     let store = InMemoryLeaseStore::new();
@@ -631,10 +669,16 @@ async fn test_adversarial_failed_old_release_locks_profile_and_still_returns_new
     let (status, resp) = broker.revalidate(&pilot, &lease_id(&new)).await;
     assert_eq!(
         status, 403,
-        "the lock covers the profile, not one lease: {resp}"
+        "the lock covers the runner, not one lease: {resp}"
     );
     assert_eq!(resp["reason"], "runner-locked");
+    let (status, resp) = broker
+        .mint(&pilot, json!({"target": "api.github.com", "profile": "ci"}))
+        .await;
+    assert_eq!(status, 403, "the lock covers every profile: {resp}");
+    assert_eq!(resp["error"], "runner-locked");
 
+    // The lock is per runner; the audit line still names the lease's run and profile.
     let lockout = broker
         .audit
         .events()
@@ -740,9 +784,9 @@ async fn test_adversarial_revoked_expired_and_unknown_leases() {
     assert_eq!(status, 404);
 }
 
-/// The lock follows the lease's recorded profile, so a DELETE cannot choose which profile pays.
+/// A failed DELETE locks the owning runner for every profile; the audit keeps the lease's profile.
 #[tokio::test]
-async fn test_adversarial_failed_delete_locks_the_lease_profile() {
+async fn test_adversarial_failed_delete_locks_the_runner() {
     let pki = Pki::new();
     let upstream = FakeUpstream::new();
     let store = InMemoryLeaseStore::new();
@@ -774,7 +818,8 @@ async fn test_adversarial_failed_delete_locks_the_lease_profile() {
     let (status, resp) = broker
         .mint(&pilot, json!({"target": "api.github.com", "profile": "ci"}))
         .await;
-    assert_eq!(status, 201, "{resp}");
+    assert_eq!(status, 403, "another profile of the same runner: {resp}");
+    assert_eq!(resp["error"], "runner-locked");
 
     let lockout = broker
         .audit
