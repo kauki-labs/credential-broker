@@ -36,7 +36,7 @@ use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Ve
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
     policy::Policy,
-    source::{lockout_subject, LeaseRecord, LeaseStore, SourceRegistry},
+    source::{LeaseRecord, LeaseStore, SourceRegistry},
 };
 
 pub const DEFAULT_SPIFFE_PREFIX: &str = "spiffe://kauki.xyz/runner/";
@@ -91,8 +91,8 @@ pub enum SpiffeAuthResult {
 /// Extracts a SPIFFE identity exclusively from X.509 SubjectAlternativeName URI entries matching prefix.
 /// Requires exact count == 1 matching SPIFFE URI. CN is completely ignored.
 ///
-/// A matching URI with a NUL byte is `InvalidCert`: the lockout subject is
-/// `spiffe_id || 0x00 || profile`, so such an id could collide with another id's profile key.
+/// A matching URI with a NUL byte is `InvalidCert`: no valid SPIFFE id contains one, and a
+/// malformed id must not reach store keys, lockout hashes or audit lines.
 pub fn extract_spiffe_identity(cert: &CertificateDer<'_>, prefix: &str) -> SpiffeAuthResult {
     let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert.as_ref()) else {
         return SpiffeAuthResult::InvalidCert;
@@ -125,7 +125,7 @@ pub struct Metrics {
     pub minted_total: AtomicU64,
     pub revoked_total: AtomicU64,
     pub denials_total: AtomicU64,
-    /// `(spiffe_id, profile)` lockouts after a failed upstream release; an alert source.
+    /// Runner lockouts after a failed upstream release; an alert source.
     pub lockouts_total: AtomicU64,
 }
 
@@ -324,10 +324,11 @@ async fn handle_post_lease(
         }
     };
 
-    // 1. Check if runner is locked out
+    // 1. Check if runner is locked out. Per runner, not per profile: the profile is
+    // caller-asserted, so a per-profile lock could be dodged by sending another name.
     if state
         .store
-        .is_runner_locked(&lockout_subject(spiffe_id, profile.as_deref()))
+        .is_runner_locked(spiffe_id)
         .await
         .unwrap_or(false)
     {
@@ -480,8 +481,8 @@ async fn handle_post_lease(
 
     state.metrics.minted_total.fetch_add(1, Ordering::Relaxed);
 
-    // 9. Release the superseded lease. A failure locks its `(spiffe_id, profile)` (via
-    // `release`) but the new lease is still returned: it is stored, audited and revocable.
+    // 9. Release the superseded lease. A failure locks the runner (via `release`) but the
+    // new lease is still returned: it is stored, audited and revocable.
     if let Some(old) = superseded {
         release(
             state,
@@ -540,8 +541,8 @@ async fn handle_delete_lease(
 
 /// Revokes `lease` upstream and marks it revoked; `false` when the upstream refused.
 ///
-/// A refusal locks the lease's own `(spiffe_id, profile)`, never one the caller names, and
-/// increments `lockouts_total`. Audit lines carry the lease's recorded `run_id` and `profile`.
+/// A refusal locks the runner for every profile and increments `lockouts_total`. Audit lines
+/// carry the lease's recorded `run_id` and `profile`; neither is part of the lockout key.
 async fn release(
     state: &State,
     spiffe_id: &str,
@@ -568,11 +569,10 @@ async fn release(
             (true, "ok", reason)
         }
         Err(err) => {
-            tracing::warn!(spiffe_id, lease_id, %err, "upstream revoke failed - locking runner profile");
-            let subject = lockout_subject(spiffe_id, lease.profile.as_deref());
+            tracing::warn!(spiffe_id, lease_id, %err, "upstream revoke failed - locking runner");
             // The counter is the alert, so it fires either way; the audit says whether the lock held.
             state.metrics.lockouts_total.fetch_add(1, Ordering::Relaxed);
-            match state.store.mark_runner_locked(&subject).await {
+            match state.store.mark_runner_locked(spiffe_id).await {
                 Ok(()) => (false, "lockout", Some("revoke-failed")),
                 Err(e) => {
                     tracing::error!(spiffe_id, lease_id, %e, "lockout store write failed");
@@ -654,7 +654,7 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
          # HELP credbroker_denials_total Total requests denied\n\
          # TYPE credbroker_denials_total counter\n\
          credbroker_denials_total {}\n\
-         # HELP credbroker_lockouts_total Runner profiles locked after a failed upstream release\n\
+         # HELP credbroker_lockouts_total Runners locked after a failed upstream release\n\
          # TYPE credbroker_lockouts_total counter\n\
          credbroker_lockouts_total {}\n",
         minted, revoked, denials, lockouts
@@ -801,7 +801,7 @@ mod spiffe_san {
         );
     }
 
-    /// `spiffe://…/a\0dev` with no profile would hash to the lockout key of `…/a` with profile `dev`.
+    /// No valid SPIFFE id contains a NUL; refuse it before it reaches store keys or audit lines.
     #[test]
     fn extract_spiffe_identity_should_refuse_when_uri_contains_nul() {
         let cert = cert_with_uri("spiffe://kauki.xyz/runner/a\0dev");

@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     policy::Policy,
-    source::{lockout_subject, LeaseRecord, LeaseStore, StoreError},
+    source::{LeaseRecord, LeaseStore, StoreError},
 };
 
 /// Outcome of `GET /v1/leases/{id}`, decided in this order: ownership, gone, lockout, policy.
@@ -18,7 +18,7 @@ pub(crate) enum Verdict {
     NotFound,
     /// Revoked, superseded or expired.
     Gone,
-    /// `(spiffe_id, profile)` of the lease is locked after a failed upstream release.
+    /// The owning runner is locked after a failed upstream release, under any profile.
     RunnerLocked,
     /// No policy rule matches `(spiffe_id, target)` any more.
     PolicyDenied,
@@ -76,8 +76,8 @@ pub(crate) async fn revalidate(
     if is_gone(&record, now) {
         return Ok(Verdict::Gone);
     }
-    let subject = lockout_subject(spiffe_id, record.profile.as_deref());
-    if store.is_runner_locked(&subject).await? {
+    // Per runner, not per profile: the profile is caller-asserted (see `LeaseStore`).
+    if store.is_runner_locked(spiffe_id).await? {
         return Ok(Verdict::RunnerLocked);
     }
     // A rule that now names another source did not grant this lease.

@@ -143,18 +143,6 @@ impl std::fmt::Debug for LeaseRecord {
     }
 }
 
-/// The lockout subject for `(spiffe_id, profile)`: `spiffe_id || 0x00 || profile`.
-///
-/// An empty or absent profile maps to the bare `spiffe_id`, today's per-identity key. The
-/// subject is unambiguous only because SPIFFE ids with a NUL are refused at the TLS layer
-/// and the profile grammar excludes NUL. Stores hash or index the subject as is.
-pub fn lockout_subject(spiffe_id: &str, profile: Option<&str>) -> String {
-    match profile {
-        Some(p) if !p.is_empty() => format!("{spiffe_id}\0{p}"),
-        _ => spiffe_id.to_string(),
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("lease store error: {0}")]
@@ -163,7 +151,8 @@ pub enum StoreError {
 
 /// Storage interface for active lease records and runner lockout states.
 ///
-/// The lockout methods take a subject from [`lockout_subject`], not a bare SPIFFE id.
+/// The lockout methods take the bare SPIFFE id: a lock covers every profile of the runner,
+/// because the profile is caller-asserted and a per-profile lock could be dodged by renaming it.
 pub trait LeaseStore: Send + Sync {
     fn put<'a>(&'a self, lease: LeaseRecord) -> BoxFuture<'a, Result<(), StoreError>>;
     fn get<'a>(

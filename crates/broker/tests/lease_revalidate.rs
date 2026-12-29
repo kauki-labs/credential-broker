@@ -14,8 +14,8 @@ use credential_broker::{
     policy::{Denied, Policy, PolicyError},
     server::{serve, TlsMaterial},
     source::{
-        validate_repo_write_narrowing, BoxFuture, CredentialSource, InMemoryLeaseStore,
-        LeaseStore, MintedLease, SourceError, SourceRegistry,
+        validate_repo_write_narrowing, BoxFuture, CredentialSource, InMemoryLeaseStore, LeaseStore,
+        MintedLease, SourceError, SourceRegistry,
     },
 };
 use rcgen::{
@@ -478,7 +478,10 @@ async fn test_positive_lockout_covers_every_profile_of_the_runner() {
     }
 
     let (status, resp) = broker.revalidate(&pilot, &lease_id(&b_before)).await;
-    assert_eq!(status, 403, "a profile-b lease from before the lock: {resp}");
+    assert_eq!(
+        status, 403,
+        "a profile-b lease from before the lock: {resp}"
+    );
     assert_eq!(resp["reason"], "runner-locked");
 
     let (status, resp) = broker
