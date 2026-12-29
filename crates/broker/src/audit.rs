@@ -29,6 +29,10 @@ pub struct AuditEvent {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -165,6 +169,8 @@ mod tests {
             action: "mint".into(),
             outcome: "ok".into(),
             reason: None,
+            run_id: None,
+            profile: None,
         };
 
         sink.record(&event).expect("record");
@@ -188,6 +194,8 @@ mod tests {
             action: "mint".into(),
             outcome: "denied".into(),
             reason: Some("no-rule".into()),
+            run_id: None,
+            profile: None,
         };
         assert!(sink.record(&event).is_err());
     }

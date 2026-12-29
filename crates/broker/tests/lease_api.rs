@@ -1145,7 +1145,13 @@ async fn test_positive_legacy_request_without_new_fields_has_no_audit_fields() {
         json!({"target": "api.github.com", "profile": ""}),
     ] {
         let (status, resp) = harness
-            .request(Some((&cert, &key)), "POST", "/v1/leases", Some(&body), Some("t-1"))
+            .request(
+                Some((&cert, &key)),
+                "POST",
+                "/v1/leases",
+                Some(&body),
+                Some("t-1"),
+            )
             .await
             .expect("request");
         assert_eq!(status, 201, "{:?}", resp);
@@ -1236,11 +1242,26 @@ async fn test_adversarial_hostile_field_values_are_refused_before_any_side_effec
         (json!({"profile": "ghp_INJECTEDCREDENTIAL"}), vec![]),
         (json!({"profile": hex32}), vec![]),
         (json!({}), vec!["00-INJECTEDTRACE-00f067aa0ba902b7-01"]),
-        (json!({}), vec!["00-00000000000000000000000000000000-00f067aa0ba902b7-01"]),
-        (json!({}), vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"]),
-        (json!({}), vec!["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"]),
-        (json!({}), vec!["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"]),
-        (json!({}), vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"]),
+        (
+            json!({}),
+            vec!["00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
+        ),
+        (
+            json!({}),
+            vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"],
+        ),
+        (
+            json!({}),
+            vec!["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+        ),
+        (
+            json!({}),
+            vec!["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"],
+        ),
+        (
+            json!({}),
+            vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"],
+        ),
         (json!({}), vec![""]),
         (json!({}), vec![TRACEPARENT, TRACEPARENT]),
     ];
@@ -1252,7 +1273,14 @@ async fn test_adversarial_hostile_field_values_are_refused_before_any_side_effec
         }
         let headers: Vec<(&str, &str)> = tps.iter().map(|v| ("traceparent", *v)).collect();
         let (status, resp) = harness
-            .request_with_headers(Some((&cert, &key)), "POST", "/v1/leases", Some(&body), None, &headers)
+            .request_with_headers(
+                Some((&cert, &key)),
+                "POST",
+                "/v1/leases",
+                Some(&body),
+                None,
+                &headers,
+            )
             .await
             .expect("request");
         assert_eq!(status, 400, "body={body} headers={tps:?} resp={resp}");
@@ -1260,7 +1288,10 @@ async fn test_adversarial_hostile_field_values_are_refused_before_any_side_effec
         assert!(!echoed.contains("INJECTED"), "error echoes input: {echoed}");
     }
 
-    assert!(harness.audit_sink.events().is_empty(), "nothing in the audit sink");
+    assert!(
+        harness.audit_sink.events().is_empty(),
+        "nothing in the audit sink"
+    );
     assert_eq!(harness.mock_source.mint_count.load(Ordering::SeqCst), 0);
     for line in logs.lock().unwrap().iter() {
         for raw in ["INJECTED", "ghp_", "0123456789abcdef", "aaaaaaaa"] {
@@ -1296,7 +1327,10 @@ async fn test_adversarial_audit_file_holds_no_token_key_or_certificate_bytes() {
     }
     let content = std::fs::read_to_string(&path).expect("read");
 
-    assert!(content.contains("\"run_id\":\"r1\""), "scan is not vacuous: {content}");
+    assert!(
+        content.contains("\"run_id\":\"r1\""),
+        "scan is not vacuous: {content}"
+    );
     for secret in [
         token.as_str(),
         "ghs_",

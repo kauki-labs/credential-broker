@@ -146,20 +146,106 @@ struct CreateLeaseBody {
     ttl_secs: Option<u64>,
     #[serde(alias = "scope")]
     scope_narrow: Option<serde_json::Value>,
+    run_id: Option<String>,
+    profile: Option<String>,
+}
+
+const MAX_FIELD_LEN: usize = 64;
+
+/// `run_id`: 1 to 64 chars of `A-Za-z0-9_-`.
+fn valid_run_id(v: &str) -> bool {
+    (1..=MAX_FIELD_LEN).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Prefixes of well-known credentials; a profile name must never be one (INV-2: it reaches the audit).
+const CREDENTIAL_PREFIXES: [&str; 8] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk_",
+    "sk-",
+];
+
+/// `profile`: the sandy profile-name grammar (`identity-profiles.md`): 1 to 64 chars of
+/// `A-Za-z0-9-_.`, a letter or digit first, and not shaped like a credential.
+fn valid_profile(v: &str) -> bool {
+    let grammar = (1..=MAX_FIELD_LEN).contains(&v.len())
+        && v.as_bytes()[0].is_ascii_alphanumeric()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    let credential_like = CREDENTIAL_PREFIXES
+        .iter()
+        .any(|p| v.to_ascii_lowercase().starts_with(p))
+        || (v.len() >= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+    grammar && !credential_like
+}
+
+/// Trace id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`, lowercase, no all-zero id).
+fn traceparent_trace_id(v: &str) -> Option<String> {
+    let parts: Vec<&str> = v.split('-').collect();
+    let [version, trace, parent, flags] = parts[..] else {
+        return None;
+    };
+    let lower_hex = |s: &str, n: usize| {
+        s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let nonzero = |s: &str| s.bytes().any(|b| b != b'0');
+    (lower_hex(version, 2)
+        && version != "ff"
+        && lower_hex(trace, 32)
+        && nonzero(trace)
+        && lower_hex(parent, 16)
+        && nonzero(parent)
+        && lower_hex(flags, 2)
+        && v.len() == 55)
+        .then(|| trace.to_string())
+}
+
+/// The trace id of the one `traceparent` header, `Ok(None)` when absent, `Err` when repeated or malformed.
+fn read_traceparent(req: &Request<Incoming>) -> Result<Option<String>, ()> {
+    let mut values = req.headers().get_all("traceparent").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first
+        .to_str()
+        .ok()
+        .and_then(traceparent_trace_id)
+        .map(Some)
+        .ok_or(())
 }
 
 async fn handle_post_lease(
     state: &State,
     spiffe_id: &str,
     trace_id: Option<String>,
+    traceparent_trace_id: Option<String>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
+    // The `traceparent` trace id joins sandy's span, so it wins over the legacy `x-trace-id`.
+    let trace_id = traceparent_trace_id.or(trace_id);
     let Ok(body_bytes) = req.into_body().collect().await.map(|b| b.to_bytes()) else {
         return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
     };
     let Ok(parsed_body) = serde_json::from_slice::<CreateLeaseBody>(&body_bytes) else {
         return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
     };
+    let run_id = parsed_body.run_id.clone();
+    // An empty profile is the legacy "no profile".
+    let profile = parsed_body.profile.clone().filter(|p| !p.is_empty());
+    if run_id.as_deref().is_some_and(|v| !valid_run_id(v))
+        || profile.as_deref().is_some_and(|v| !valid_profile(v))
+    {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
+    }
 
     // 1. Check if runner is locked out
     if state
@@ -178,6 +264,8 @@ async fn handle_post_lease(
             action: "mint".to_string(),
             outcome: "denied".to_string(),
             reason: Some("runner-locked".to_string()),
+            run_id: run_id.clone(),
+            profile: profile.clone(),
         });
         return reply(StatusCode::FORBIDDEN, json!({"error": "runner-locked"}));
     }
@@ -196,6 +284,8 @@ async fn handle_post_lease(
                 action: "mint".to_string(),
                 outcome: "denied".to_string(),
                 reason: Some(denied.code().to_string()),
+                run_id: run_id.clone(),
+                profile: profile.clone(),
             });
             return reply(StatusCode::FORBIDDEN, json!({"error": denied.code()}));
         }
@@ -224,6 +314,8 @@ async fn handle_post_lease(
                     action: "mint".to_string(),
                     outcome: "denied".to_string(),
                     reason: Some(denied.code().to_string()),
+                    run_id: run_id.clone(),
+                    profile: profile.clone(),
                 });
                 return reply(StatusCode::FORBIDDEN, json!({"error": denied.code()}));
             }
@@ -247,6 +339,8 @@ async fn handle_post_lease(
                 action: "mint".to_string(),
                 outcome: "failed".to_string(),
                 reason: Some("mint-failed".to_string()),
+                run_id: run_id.clone(),
+                profile: profile.clone(),
             });
             return reply(StatusCode::BAD_GATEWAY, json!({"error": "mint-failed"}));
         }
@@ -287,6 +381,8 @@ async fn handle_post_lease(
         action: "mint".to_string(),
         outcome: "ok".to_string(),
         reason: None,
+        run_id: run_id.clone(),
+        profile: profile.clone(),
     };
 
     if let Err(e) = state.audit.record(&audit_event) {
@@ -363,6 +459,8 @@ async fn handle_delete_lease(
                 action: "revoke".to_string(),
                 outcome: "ok".to_string(),
                 reason: None,
+                run_id: None,
+                profile: None,
             });
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
@@ -381,6 +479,8 @@ async fn handle_delete_lease(
                 action: "revoke".to_string(),
                 outcome: "lockout".to_string(),
                 reason: Some("revoke-failed".to_string()),
+                run_id: None,
+                profile: None,
             });
             reply(StatusCode::BAD_GATEWAY, json!({"error": "revoke-failed"}))
         }
@@ -435,7 +535,10 @@ async fn handle(
 
     let path = req.uri().path();
     if req.method() == Method::POST && path == "/v1/leases" {
-        handle_post_lease(&state, &spiffe_id, trace_id, req).await
+        let Ok(traceparent) = read_traceparent(&req) else {
+            return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
+        };
+        handle_post_lease(&state, &spiffe_id, trace_id, traceparent, req).await
     } else if req.method() == Method::DELETE && path.starts_with("/v1/leases/") {
         let lease_id = &path["/v1/leases/".len()..];
         if lease_id.is_empty() {
