@@ -4,7 +4,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       forAllSystems =
         f:
@@ -64,6 +64,11 @@
               };
             };
           };
+      });
+
+      # `nix flake check` builds the broker with its checkPhase (cargo test, openbao on PATH).
+      checks = forAllSystems (pkgs: {
+        broker-tests = self.packages.${pkgs.stdenv.hostPlatform.system}.credential-broker;
       });
 
       devShells = forAllSystems (pkgs: {
