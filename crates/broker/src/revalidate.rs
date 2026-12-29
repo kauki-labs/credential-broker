@@ -80,9 +80,10 @@ pub(crate) async fn revalidate(
     if store.is_runner_locked(&subject).await? {
         return Ok(Verdict::RunnerLocked);
     }
+    // A rule that now names another source did not grant this lease.
     match policy.decide(spiffe_id, &record.target) {
-        Ok(_) => Ok(Verdict::Active(record)),
-        Err(_) => Ok(Verdict::PolicyDenied),
+        Ok(rule) if rule.source == record.source => Ok(Verdict::Active(record)),
+        _ => Ok(Verdict::PolicyDenied),
     }
 }
 

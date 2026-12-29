@@ -570,11 +570,15 @@ async fn release(
         Err(err) => {
             tracing::warn!(spiffe_id, lease_id, %err, "upstream revoke failed - locking runner profile");
             let subject = lockout_subject(spiffe_id, lease.profile.as_deref());
-            if let Err(e) = state.store.mark_runner_locked(&subject).await {
-                tracing::error!(spiffe_id, lease_id, %e, "lockout store write failed");
-            }
+            // The counter is the alert, so it fires either way; the audit says whether the lock held.
             state.metrics.lockouts_total.fetch_add(1, Ordering::Relaxed);
-            (false, "lockout", Some("revoke-failed"))
+            match state.store.mark_runner_locked(&subject).await {
+                Ok(()) => (false, "lockout", Some("revoke-failed")),
+                Err(e) => {
+                    tracing::error!(spiffe_id, lease_id, %e, "lockout store write failed");
+                    (false, "lockout-failed", Some("revoke-failed"))
+                }
+            }
         }
     };
     let _ = state.audit.record(&AuditEvent {
