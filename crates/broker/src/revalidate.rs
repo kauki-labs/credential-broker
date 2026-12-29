@@ -250,6 +250,25 @@ mod check_order {
         assert!(matches!(check, Ok(SupersedeCheck::Allowed(_))));
     }
 
+    /// A rule that now names another source did not grant this lease.
+    #[tokio::test]
+    async fn revalidate_should_deny_when_rule_source_changed_since_mint() {
+        let store = stored(record(Some("dev"))).await;
+        let moved = r#"{"rules":[{"spiffe_id":"spiffe://kauki.xyz/runner/pilot",
+            "target":"api.github.com","source":"other","max_ttl_secs":60}]}"#;
+        let verdict = revalidate(&policy(moved), &store, PILOT, "lease-1", NOW).await;
+        assert_eq!(verdict.expect("store"), Verdict::PolicyDenied);
+    }
+
+    /// `upstream_handle` is the raw token for some sources (INV-2).
+    #[test]
+    fn lease_record_debug_should_redact_upstream_handle() {
+        let mut rec = record(Some("dev"));
+        rec.upstream_handle = Some("ghs_secret_handle".into());
+        let rendered = format!("{rec:?} {:?}", Verdict::Active(rec.clone()));
+        assert!(!rendered.contains("ghs_secret_handle"), "{rendered}");
+    }
+
     #[test]
     fn lockout_subject_should_map_empty_profile_to_bare_spiffe_id() {
         assert_eq!(lockout_subject(PILOT, None), PILOT);
