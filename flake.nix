@@ -4,7 +4,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       forAllSystems =
         f:
@@ -29,6 +29,10 @@
           nativeCheckInputs = with pkgs; [
             openbao
           ];
+          # The sandbox has no CA store; rustls-platform-verifier fails the client build without one.
+          preCheck = ''
+            export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          '';
         };
       } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         container-image =
@@ -64,6 +68,11 @@
               };
             };
           };
+      });
+
+      # `nix flake check` builds the broker with its checkPhase (cargo test, openbao on PATH).
+      checks = forAllSystems (pkgs: {
+        broker-tests = self.packages.${pkgs.stdenv.hostPlatform.system}.credential-broker;
       });
 
       devShells = forAllSystems (pkgs: {
