@@ -12,7 +12,8 @@ use crate::{
 /// OpenBao KV v2 backed implementation of `LeaseStore`.
 ///
 /// Stores active and historical leases under `leases/<lease_id>`
-/// and locked runner states under `lockouts/<sha256(spiffe_id)>`.
+/// and locked runner states under `lockouts/<sha256(spiffe_id || 0x00 || profile)>`
+/// (`lockouts/<sha256(spiffe_id)>` for the empty profile); see [`crate::source::lockout_subject`].
 #[derive(Clone)]
 pub struct OpenBaoKvLeaseStore {
     client: Arc<OpenBaoClient>,
@@ -93,9 +94,15 @@ impl LeaseStore for OpenBaoKvLeaseStore {
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let path = Self::lockout_path(spiffe_id);
+            // The subject is `spiffe_id || 0x00 || profile`; store the parts, not the NUL.
+            let (id, profile) = match spiffe_id.split_once('\0') {
+                Some((id, profile)) => (id, Some(profile)),
+                None => (spiffe_id, None),
+            };
             let body = serde_json::json!({
                 "locked": true,
-                "spiffe_id": spiffe_id,
+                "spiffe_id": id,
+                "profile": profile,
                 "locked_at": current_timestamp(),
             });
             self.client
