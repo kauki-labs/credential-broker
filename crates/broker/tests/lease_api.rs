@@ -8,6 +8,8 @@ use std::{
     },
 };
 
+use std::sync::OnceLock;
+
 use credential_broker::{
     audit::MemoryAuditSink,
     policy::{Denied, Policy, PolicyError},
@@ -247,6 +249,20 @@ impl Harness {
         body: Option<&serde_json::Value>,
         trace_id: Option<&str>,
     ) -> io::Result<(u16, serde_json::Value)> {
+        self.request_with_headers(client, method, path, body, trace_id, &[])
+            .await
+    }
+
+    /// Like `request`, with extra raw headers (a name may repeat).
+    async fn request_with_headers(
+        &self,
+        client: Option<(&str, &str)>,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        trace_id: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> io::Result<(u16, serde_json::Value)> {
         let mut roots = RootCertStore::empty();
         for ca in CertificateDer::pem_slice_iter(self.server_ca_pem.as_bytes()) {
             roots.add(ca.expect("ca pem")).expect("root");
@@ -289,6 +305,9 @@ impl Harness {
         );
         if let Some(tid) = trace_id {
             req.push_str(&format!("X-Trace-Id: {}\r\n", tid));
+        }
+        for (name, value) in extra_headers {
+            req.push_str(&format!("{}: {}\r\n", name, value));
         }
         req.push_str("\r\n");
 
@@ -1002,4 +1021,291 @@ async fn test_metrics_endpoint_exposes_counters() {
     let raw = resp["raw"].as_str().unwrap();
     assert!(raw.contains("credbroker_leases_minted_total 1"));
     assert!(raw.contains("credbroker_leases_revoked_total 0"));
+}
+
+// ----------------------------------------------------------------------------
+// Block 1: run_id, profile and traceparent on the lease request
+// ----------------------------------------------------------------------------
+
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+/// Every tracing event of this test binary, flattened to text, for the no-raw-value scan.
+static CAPTURED_LOGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+
+struct LogCapture(Arc<Mutex<Vec<String>>>);
+
+struct TextVisitor(String);
+
+impl tracing::field::Visit for TextVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={:?}", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = TextVisitor(event.metadata().name().to_string());
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(visitor.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn capture_logs() -> Arc<Mutex<Vec<String>>> {
+    let logs = CAPTURED_LOGS.get_or_init(|| {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _ = tracing::subscriber::set_global_default(LogCapture(Arc::clone(&logs)));
+        logs
+    });
+    Arc::clone(logs)
+}
+
+fn pilot_cert(harness: &Harness) -> (String, String) {
+    harness.runners_ca.leaf(
+        Some("pilot-runner"),
+        vec!["spiffe://kauki.xyz/runner/pilot"],
+        vec![],
+        ExtendedKeyUsagePurpose::ClientAuth,
+        false,
+    )
+}
+
+fn audit_json(harness: &Harness) -> Vec<serde_json::Value> {
+    harness
+        .audit_sink
+        .events()
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_positive_lease_request_fields_are_recorded_in_audit() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    let (status, resp) = harness
+        .request_with_headers(
+            Some((&cert, &key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({"target": "api.github.com", "run_id": "r1", "profile": "dev"})),
+            None,
+            &[("traceparent", TRACEPARENT)],
+        )
+        .await
+        .expect("request");
+
+    assert_eq!(status, 201, "{:?}", resp);
+    let events = audit_json(&harness);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["run_id"], "r1");
+    assert_eq!(events[0]["profile"], "dev");
+    assert_eq!(events[0]["trace_id"], TRACE_ID);
+}
+
+#[tokio::test]
+async fn test_positive_traceparent_trace_id_wins_over_x_trace_id() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    let (status, _) = harness
+        .request_with_headers(
+            Some((&cert, &key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({"target": "api.github.com"})),
+            Some("legacy-trace"),
+            &[("traceparent", TRACEPARENT)],
+        )
+        .await
+        .expect("request");
+
+    assert_eq!(status, 201);
+    assert_eq!(audit_json(&harness)[0]["trace_id"], TRACE_ID);
+}
+
+#[tokio::test]
+async fn test_positive_legacy_request_without_new_fields_has_no_audit_fields() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    for body in [
+        json!({"target": "api.github.com"}),
+        json!({"target": "api.github.com", "profile": ""}),
+    ] {
+        let (status, resp) = harness
+            .request(Some((&cert, &key)), "POST", "/v1/leases", Some(&body), Some("t-1"))
+            .await
+            .expect("request");
+        assert_eq!(status, 201, "{:?}", resp);
+    }
+
+    for event in audit_json(&harness) {
+        assert!(event.get("run_id").is_none(), "{event}");
+        assert!(event.get("profile").is_none(), "{event}");
+        assert_eq!(event["trace_id"], "t-1");
+    }
+}
+
+#[tokio::test]
+async fn test_positive_denied_request_audit_still_carries_run_and_profile() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    let (status, _) = harness
+        .request(
+            Some((&cert, &key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({"target": "evil.example", "run_id": "r9", "profile": "dev"})),
+            None,
+        )
+        .await
+        .expect("request");
+
+    assert_eq!(status, 403);
+    let events = audit_json(&harness);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "denied");
+    assert_eq!(events[0]["run_id"], "r9");
+    assert_eq!(events[0]["profile"], "dev");
+}
+
+#[tokio::test]
+async fn test_positive_malformed_traceparent_on_delete_does_not_block_revoke() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+    let (_, resp) = harness
+        .request(
+            Some((&cert, &key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({"target": "api.github.com"})),
+            None,
+        )
+        .await
+        .expect("request");
+    let path = format!("/v1/leases/{}", resp["lease_id"].as_str().unwrap());
+
+    let (status, _) = harness
+        .request_with_headers(
+            Some((&cert, &key)),
+            "DELETE",
+            &path,
+            None,
+            None,
+            &[("traceparent", "not-a-traceparent")],
+        )
+        .await
+        .expect("request");
+
+    assert_eq!(status, 204);
+}
+
+#[tokio::test]
+async fn test_adversarial_hostile_field_values_are_refused_before_any_side_effect() {
+    let logs = capture_logs();
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    let long65 = "a".repeat(65);
+    let hex32 = "0123456789abcdef".repeat(2);
+    // (extra body fields, traceparent header values)
+    let cases: Vec<(serde_json::Value, Vec<&str>)> = vec![
+        (json!({"run_id": "r1\nINJECTED-RUN"}), vec![]),
+        (json!({"run_id": long65}), vec![]),
+        (json!({"run_id": ""}), vec![]),
+        (json!({"run_id": "run id"}), vec![]),
+        (json!({"run_id": "r\u{e9}1"}), vec![]),
+        (json!({"run_id": 5}), vec![]),
+        (json!({"profile": long65}), vec![]),
+        (json!({"profile": "dev\nINJECTED-PROFILE"}), vec![]),
+        (json!({"profile": ".."}), vec![]),
+        (json!({"profile": "-dev"}), vec![]),
+        (json!({"profile": "ghp_INJECTEDCREDENTIAL"}), vec![]),
+        (json!({"profile": hex32}), vec![]),
+        (json!({}), vec!["00-INJECTEDTRACE-00f067aa0ba902b7-01"]),
+        (json!({}), vec!["00-00000000000000000000000000000000-00f067aa0ba902b7-01"]),
+        (json!({}), vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"]),
+        (json!({}), vec!["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"]),
+        (json!({}), vec!["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"]),
+        (json!({}), vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"]),
+        (json!({}), vec![""]),
+        (json!({}), vec![TRACEPARENT, TRACEPARENT]),
+    ];
+
+    for (extra, tps) in cases {
+        let mut body = json!({"target": "api.github.com"});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let headers: Vec<(&str, &str)> = tps.iter().map(|v| ("traceparent", *v)).collect();
+        let (status, resp) = harness
+            .request_with_headers(Some((&cert, &key)), "POST", "/v1/leases", Some(&body), None, &headers)
+            .await
+            .expect("request");
+        assert_eq!(status, 400, "body={body} headers={tps:?} resp={resp}");
+        let echoed = resp.to_string();
+        assert!(!echoed.contains("INJECTED"), "error echoes input: {echoed}");
+    }
+
+    assert!(harness.audit_sink.events().is_empty(), "nothing in the audit sink");
+    assert_eq!(harness.mock_source.mint_count.load(Ordering::SeqCst), 0);
+    for line in logs.lock().unwrap().iter() {
+        for raw in ["INJECTED", "ghp_", "0123456789abcdef", "aaaaaaaa"] {
+            assert!(!line.contains(raw), "log line carries raw value: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_adversarial_audit_file_holds_no_token_key_or_certificate_bytes() {
+    let harness = Harness::start(STANDARD_POLICY).await;
+    let (cert, key) = pilot_cert(&harness);
+
+    let (status, resp) = harness
+        .request_with_headers(
+            Some((&cert, &key)),
+            "POST",
+            "/v1/leases",
+            Some(&json!({"target": "api.github.com", "run_id": "r1", "profile": "dev"})),
+            None,
+            &[("traceparent", TRACEPARENT)],
+        )
+        .await
+        .expect("request");
+    assert_eq!(status, 201);
+    let token = resp["token"].as_str().expect("token").to_string();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("audit.jsonl");
+    let sink = credential_broker::audit::FileAuditSink::open(&path).expect("open");
+    for event in harness.audit_sink.events() {
+        credential_broker::audit::AuditSink::record(&sink, &event).expect("record");
+    }
+    let content = std::fs::read_to_string(&path).expect("read");
+
+    assert!(content.contains("\"run_id\":\"r1\""), "scan is not vacuous: {content}");
+    for secret in [
+        token.as_str(),
+        "ghs_",
+        "token",
+        "PRIVATE KEY",
+        "BEGIN CERTIFICATE",
+        key.lines().nth(1).unwrap(),
+        cert.lines().nth(1).unwrap(),
+    ] {
+        assert!(!content.contains(secret), "audit file carries {secret}");
+    }
 }
