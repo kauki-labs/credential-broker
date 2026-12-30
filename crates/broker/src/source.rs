@@ -121,6 +121,9 @@ pub struct LeaseRecord {
     /// Run id from the mint request, for audit lines of later revokes and lockouts.
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Set while a supersede holds this lease: the one claimed supersede mints and releases it.
+    #[serde(default)]
+    pub superseding: bool,
 }
 
 impl std::fmt::Debug for LeaseRecord {
@@ -139,6 +142,7 @@ impl std::fmt::Debug for LeaseRecord {
             .field("revoked", &self.revoked)
             .field("profile", &self.profile)
             .field("run_id", &self.run_id)
+            .field("superseding", &self.superseding)
             .finish()
     }
 }
@@ -147,6 +151,17 @@ impl std::fmt::Debug for LeaseRecord {
 pub enum StoreError {
     #[error("lease store error: {0}")]
     Storage(String),
+}
+
+/// Result of `LeaseStore::claim_supersede`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupersedeClaim {
+    /// This caller now holds the lease and alone may mint its replacement and release it.
+    Claimed(LeaseRecord),
+    /// Another supersede holds the lease.
+    Contended,
+    /// The lease is missing or already revoked.
+    Gone,
 }
 
 /// Storage interface for active lease records and runner lockout states.
@@ -160,6 +175,13 @@ pub trait LeaseStore: Send + Sync {
         lease_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<LeaseRecord>, StoreError>>;
     fn mark_revoked<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
+    /// Atomically claims a live lease for one supersede. Must hold across broker replicas.
+    fn claim_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>>;
+    /// Drops a claim taken by `claim_supersede` when the supersede did not complete.
+    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
     fn mark_runner_locked<'a>(
         &'a self,
         spiffe_id: &'a str,
@@ -213,6 +235,34 @@ impl LeaseStore for InMemoryLeaseStore {
             let mut map = self.leases.write().await;
             if let Some(record) = map.get_mut(lease_id) {
                 record.revoked = true;
+                record.superseding = false;
+            }
+            Ok(())
+        })
+    }
+
+    fn claim_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>> {
+        Box::pin(async move {
+            let mut map = self.leases.write().await;
+            Ok(match map.get_mut(lease_id) {
+                None => SupersedeClaim::Gone,
+                Some(record) if record.revoked => SupersedeClaim::Gone,
+                Some(record) if record.superseding => SupersedeClaim::Contended,
+                Some(record) => {
+                    record.superseding = true;
+                    SupersedeClaim::Claimed(record.clone())
+                }
+            })
+        })
+    }
+
+    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            if let Some(record) = self.leases.write().await.get_mut(lease_id) {
+                record.superseding = false;
             }
             Ok(())
         })

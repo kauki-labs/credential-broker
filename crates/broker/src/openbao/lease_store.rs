@@ -3,11 +3,14 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::client::OpenBaoClient;
+use super::client::{OpenBaoClient, OpenBaoClientError};
 use crate::{
     audit::current_timestamp,
-    source::{BoxFuture, LeaseRecord, LeaseStore, StoreError},
+    source::{BoxFuture, LeaseRecord, LeaseStore, StoreError, SupersedeClaim},
 };
+
+/// Read-modify-write attempts before a contended lease is reported as a store error.
+const CAS_ATTEMPTS: usize = 8;
 
 /// OpenBao KV v2 backed implementation of `LeaseStore`.
 ///
@@ -37,6 +40,46 @@ impl OpenBaoKvLeaseStore {
 
     fn lease_path(lease_id: &str) -> String {
         format!("leases/{}", lease_id)
+    }
+
+    /// Reads the lease, lets `edit` change it, and writes it back with KV v2 check-and-set,
+    /// so replicas never overwrite each other. `edit` returns `Some(out)` to write or `None`
+    /// to stop without writing; a lost race re-reads and re-runs `edit`.
+    async fn cas_update<T>(
+        &self,
+        lease_id: &str,
+        mut edit: impl FnMut(Option<&mut LeaseRecord>) -> Option<T>,
+    ) -> Result<Option<T>, StoreError> {
+        let path = Self::lease_path(lease_id);
+        for _ in 0..CAS_ATTEMPTS {
+            let read = self
+                .client
+                .kv_read_versioned(&self.mount, &path)
+                .await
+                .map_err(|e| StoreError::Storage(e.to_string()))?;
+            let Some((val, version)) = read else {
+                return Ok(edit(None));
+            };
+            let mut record: LeaseRecord = serde_json::from_value(val)
+                .map_err(|e| StoreError::Storage(format!("deserialization error: {}", e)))?;
+            let Some(out) = edit(Some(&mut record)) else {
+                return Ok(None);
+            };
+            let val = serde_json::to_value(&record)
+                .map_err(|e| StoreError::Storage(format!("serialization error: {}", e)))?;
+            match self
+                .client
+                .kv_write_cas(&self.mount, &path, val, Some(version))
+                .await
+            {
+                Ok(()) => return Ok(Some(out)),
+                Err(OpenBaoClientError::CasConflict) => continue,
+                Err(e) => return Err(StoreError::Storage(e.to_string())),
+            }
+        }
+        Err(StoreError::Storage(format!(
+            "lease {lease_id} still contended after {CAS_ATTEMPTS} check-and-set attempts"
+        )))
     }
 }
 
@@ -79,10 +122,54 @@ impl LeaseStore for OpenBaoKvLeaseStore {
 
     fn mark_revoked<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            if let Some(mut record) = self.get(lease_id).await? {
+            self.cas_update(lease_id, |record| {
+                let record = record?;
                 record.revoked = true;
-                self.put(record).await?;
-            }
+                record.superseding = false;
+                Some(())
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn claim_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>> {
+        Box::pin(async move {
+            let mut contended = false;
+            let claimed = self
+                .cas_update(lease_id, |record| {
+                    contended = false;
+                    let record = record?;
+                    contended = !record.revoked && record.superseding;
+                    if record.revoked || record.superseding {
+                        return None;
+                    }
+                    record.superseding = true;
+                    Some(record.clone())
+                })
+                .await?;
+            Ok(match claimed {
+                Some(record) => SupersedeClaim::Claimed(record),
+                None if contended => SupersedeClaim::Contended,
+                None => SupersedeClaim::Gone,
+            })
+        })
+    }
+
+    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.cas_update(lease_id, |record| {
+                let record = record?;
+                if record.revoked || !record.superseding {
+                    return None;
+                }
+                record.superseding = false;
+                Some(())
+            })
+            .await?;
             Ok(())
         })
     }

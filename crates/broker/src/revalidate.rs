@@ -133,6 +133,7 @@ mod check_order {
             revoked: false,
             profile: profile.map(str::to_owned),
             run_id: None,
+            superseding: false,
         }
     }
 

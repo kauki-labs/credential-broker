@@ -810,7 +810,7 @@ async fn test_adversarial_scope_widening_is_refused_with_403() {
 }
 
 #[tokio::test]
-async fn test_adversarial_failed_upstream_revoke_locks_runner_profile() {
+async fn test_adversarial_failed_upstream_revoke_locks_runner() {
     let harness = Harness::start(STANDARD_POLICY).await;
 
     let (cert_a, key_a) = harness.runners_ca.leaf(

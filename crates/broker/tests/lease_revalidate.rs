@@ -3,10 +3,10 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use credential_broker::{
@@ -123,6 +123,8 @@ struct FakeUpstream {
     fail_revoke: Arc<AtomicBool>,
     /// Lifetime of minted tokens; a negative value mints an already-expired token.
     lifetime_secs: Arc<std::sync::atomic::AtomicI64>,
+    /// Delay inside `mint`, to widen the window in which concurrent supersedes overlap.
+    mint_delay_ms: Arc<AtomicU64>,
     mint_count: Arc<AtomicUsize>,
     revoke_count: Arc<AtomicUsize>,
     revoked_handles: Arc<Mutex<Vec<String>>>,
@@ -133,6 +135,7 @@ impl FakeUpstream {
         Self {
             fail_revoke: Arc::new(AtomicBool::new(false)),
             lifetime_secs: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            mint_delay_ms: Arc::new(AtomicU64::new(0)),
             mint_count: Arc::new(AtomicUsize::new(0)),
             revoke_count: Arc::new(AtomicUsize::new(0)),
             revoked_handles: Arc::new(Mutex::new(Vec::new())),
@@ -170,6 +173,10 @@ impl CredentialSource for FakeUpstream {
         ttl_secs: u64,
     ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
         Box::pin(async move {
+            let delay = self.mint_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             let n = self.mint_count.fetch_add(1, Ordering::SeqCst);
             let lifetime = match self.lifetime_secs.load(Ordering::SeqCst) {
                 0 => ttl_secs as i64,
@@ -432,6 +439,127 @@ async fn test_positive_supersede_releases_old_lease_once() {
     );
     assert_eq!(broker.revalidate(&pilot, &old_id).await.0, 410);
     assert_eq!(broker.revalidate(&pilot, &new_id).await.0, 200);
+}
+
+/// Fires `n` supersedes of `old_id` at once and returns their statuses.
+async fn concurrent_supersedes(
+    broker: &Arc<Broker>,
+    pilot: &(String, String),
+    old_id: &str,
+    n: usize,
+) -> Vec<u16> {
+    let mut tasks = Vec::new();
+    for _ in 0..n {
+        let broker = Arc::clone(broker);
+        let pilot = pilot.clone();
+        let body = json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id});
+        tasks.push(tokio::spawn(
+            async move { broker.mint(&pilot, body).await.0 },
+        ));
+    }
+    let mut statuses = Vec::new();
+    for task in tasks {
+        statuses.push(task.await.expect("task"));
+    }
+    statuses
+}
+
+/// Two supersedes of one lease race: one wins, the other is refused before it mints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_adversarial_two_concurrent_supersedes_mint_and_release_once() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Arc::new(Broker::start(&pki, POLICY, &upstream, &store).await);
+    let pilot = pki.runner(PILOT);
+    let (_, old) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    let old_id = lease_id(&old);
+    upstream.mint_delay_ms.store(200, Ordering::SeqCst);
+
+    let statuses = concurrent_supersedes(&broker, &pilot, &old_id, 2).await;
+
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.iter().all(|s| matches!(*s, 201 | 409 | 410)),
+        "loser gets 409 or 410: {statuses:?}"
+    );
+    assert_eq!(upstream.calls(), (2, 1), "one new mint, one old release");
+    let (status, resp) = broker.revalidate(&pilot, &old_id).await;
+    assert_eq!(status, 410, "{resp}");
+}
+
+/// 50 supersedes of one lease: one mint beyond the original, one release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_adversarial_fifty_concurrent_supersedes_produce_one_mint() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Arc::new(Broker::start(&pki, POLICY, &upstream, &store).await);
+    let pilot = pki.runner(PILOT);
+    let (_, old) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    let old_id = lease_id(&old);
+    upstream.mint_delay_ms.store(200, Ordering::SeqCst);
+
+    let statuses = concurrent_supersedes(&broker, &pilot, &old_id, 50).await;
+
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.iter().all(|s| matches!(*s, 201 | 409 | 410)),
+        "losers get 409 or 410: {statuses:?}"
+    );
+    assert_eq!(upstream.calls(), (2, 1), "one new mint, one old release");
+}
+
+/// A failed mint must not strand the old lease: the supersede can be retried.
+#[tokio::test]
+async fn test_adversarial_supersede_claim_is_dropped_when_mint_fails() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Broker::start(&pki, POLICY, &upstream, &store).await;
+    let pilot = pki.runner(PILOT);
+    let (_, old) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    let old_id = lease_id(&old);
+
+    // Scope widening is refused after the old lease check and before the mint.
+    let (status, _) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id,
+                   "scope_narrow": {"repos": ["other"]}}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    let (status, resp) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id}),
+        )
+        .await;
+    assert_eq!(status, 201, "retry after a refused supersede works: {resp}");
 }
 
 /// The profile is caller-asserted, so a lock under one profile stops the runner for every profile.
