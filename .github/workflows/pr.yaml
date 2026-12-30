@@ -80,6 +80,18 @@ jobs:
             experimental-features = nix-command flakes
       - name: Run the broker Rust tests
         run: nix develop -c cargo test --workspace --locked
+  release-version:
+    name: Test the release version script
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the next_version tests
+        run: |
+          python3 -I scripts/test_next_version.py -v
+          python3 -I scripts/test_images_trigger.py -v
   chart:
     name: Helm chart and Pages
     runs-on: ubuntu-24.04
@@ -140,6 +152,7 @@ jobs:
       - docs
       - minter
       - broker-tests
+      - release-version
       - chart
     runs-on: ubuntu-24.04
     permissions: {}
