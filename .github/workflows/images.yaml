@@ -1,4 +1,4 @@
-name: Release
+name: Container Image
 # One flow for every merge to main: compute the next SemVer from Conventional Commits, build the
 # x86_64-linux credential-broker OCI image via Nix, push it to GHCR (per-run GITHUB_TOKEN, zero
 # static registry credentials) with a keyless OIDC SLSA attestation, and only then create the git

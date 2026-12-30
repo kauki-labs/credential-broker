@@ -1,7 +1,7 @@
 # Releasing
 
 Every merge to `main` produces a SemVer git tag, a GitHub Release and a GHCR image. There is no
-manual step. The flow is [`.github/workflows/release.yaml`](../../.github/workflows/release.yaml).
+manual step. The flow is [`.github/workflows/images.yaml`](../../.github/workflows/images.yaml).
 
 ## What a merge does
 
@@ -60,3 +60,11 @@ and keys to the values file that carries the image):
 
 Renovate opens one PR per new tag with `version` and `digest` updated together. The Renovate
 GitHub App needs read access to the package (public package: none).
+
+## Reuse by other services
+
+The Renovate rule matches any values file with `repository` (a GHCR image), `version` and `digest`
+on consecutive lines, so one rule in infra covers credential-broker, sandy (`sandyd`) and
+agent-memory; only their pins need the `version` key added. Those repos already publish
+`sha-<12>` images from `images.yaml`. To get version tags there, copy this repo's
+`scripts/next_version.py`, the `version` and `release` jobs, and the `VERSION` tag in the push step.
