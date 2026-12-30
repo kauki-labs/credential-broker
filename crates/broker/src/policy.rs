@@ -31,7 +31,7 @@ pub enum Denied {
     NoRule,
     #[error("requested scope widens the rule scope")]
     ScopeWidening,
-    #[error("runner profile is locked out")]
+    #[error("runner is locked out")]
     RunnerLocked,
 }
 

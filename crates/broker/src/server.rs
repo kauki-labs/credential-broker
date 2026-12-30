@@ -36,7 +36,7 @@ use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Ve
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
     policy::Policy,
-    source::{LeaseRecord, LeaseStore, SourceRegistry},
+    source::{LeaseRecord, LeaseStore, SourceRegistry, SupersedeClaim},
 };
 
 pub const DEFAULT_SPIFFE_PREFIX: &str = "spiffe://kauki.xyz/runner/";
@@ -271,7 +271,7 @@ async fn handle_post_lease(
     }
 
     // 0. `supersedes`: refuse before any mint, so a refusal changes nothing upstream.
-    let superseded = match parsed_body.supersedes.as_deref() {
+    let mut superseded = match parsed_body.supersedes.as_deref() {
         None => None,
         Some(old_id) => {
             let check = if valid_lease_id(old_id) {
@@ -305,20 +305,16 @@ async fn handle_post_lease(
             match refusal {
                 Ok(old) => Some(old),
                 Err((status, code)) => {
-                    state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
-                    let _ = state.audit.record(&AuditEvent {
-                        ts: current_timestamp(),
+                    return deny_supersede(
+                        state,
+                        spiffe_id,
                         trace_id,
-                        spiffe_id: spiffe_id.to_string(),
-                        target: parsed_body.target,
-                        lease_id: None,
-                        action: "mint".to_string(),
-                        outcome: "denied".to_string(),
-                        reason: Some(code.to_string()),
+                        parsed_body.target,
                         run_id,
                         profile,
-                    });
-                    return reply(status, json!({"error": code}));
+                        status,
+                        code,
+                    );
                 }
             }
         }
@@ -402,10 +398,43 @@ async fn handle_post_lease(
     // 5. Clamp TTL
     let effective_ttl = rule.clamp_ttl(parsed_body.ttl_secs);
 
+    // 5b. Claim the old lease atomically, still before any mint: the store settles which of
+    // several concurrent (possibly cross-replica) supersedes goes on to mint and release.
+    if let Some(checked) = superseded.take() {
+        let refusal = match state.store.claim_supersede(&checked.lease_id).await {
+            Ok(SupersedeClaim::Claimed(old)) => {
+                superseded = Some(old);
+                None
+            }
+            Ok(SupersedeClaim::Contended) => Some((StatusCode::CONFLICT, "supersede-in-progress")),
+            Ok(SupersedeClaim::Gone) => Some((StatusCode::GONE, "superseded-lease-gone")),
+            Err(e) => {
+                tracing::error!(%e, "lease store claim failed on supersedes");
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "store-failed"}),
+                );
+            }
+        };
+        if let Some((status, code)) = refusal {
+            return deny_supersede(
+                state,
+                spiffe_id,
+                trace_id,
+                parsed_body.target,
+                run_id,
+                profile,
+                status,
+                code,
+            );
+        }
+    }
+
     // 6. Mint lease
     let minted = match source.mint(&effective_scope, effective_ttl).await {
         Ok(minted) => minted,
         Err(err) => {
+            abort_claim(state, superseded.as_ref()).await;
             tracing::warn!(spiffe_id, target = %parsed_body.target, %err, "mint failed");
             state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
             let _ = state.audit.record(&AuditEvent {
@@ -438,10 +467,12 @@ async fn handle_post_lease(
         revoked: false,
         profile: profile.clone(),
         run_id: run_id.clone(),
+        superseding: false,
     };
 
     if let Err(e) = state.store.put(record).await {
         tracing::error!(%e, "lease store put failed");
+        abort_claim(state, superseded.as_ref()).await;
         if let Some(ref handle) = minted.upstream_handle {
             let _ = source.revoke(handle).await;
         }
@@ -472,6 +503,7 @@ async fn handle_post_lease(
             let _ = source.revoke(handle).await;
         }
         let _ = state.store.mark_revoked(&lease_id).await;
+        abort_claim(state, superseded.as_ref()).await;
         state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
         return reply(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -503,6 +535,44 @@ async fn handle_post_lease(
             "revocable": minted.revocable,
         }),
     )
+}
+
+/// Counts, audits and answers a refused supersede.
+#[allow(clippy::too_many_arguments)]
+fn deny_supersede(
+    state: &State,
+    spiffe_id: &str,
+    trace_id: Option<String>,
+    target: String,
+    run_id: Option<String>,
+    profile: Option<String>,
+    status: StatusCode,
+    code: &str,
+) -> Response<Full<Bytes>> {
+    state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
+    let _ = state.audit.record(&AuditEvent {
+        ts: current_timestamp(),
+        trace_id,
+        spiffe_id: spiffe_id.to_string(),
+        target,
+        lease_id: None,
+        action: "mint".to_string(),
+        outcome: "denied".to_string(),
+        reason: Some(code.to_string()),
+        run_id,
+        profile,
+    });
+    reply(status, json!({"error": code}))
+}
+
+/// Drops the supersede claim after a failure before the release, so the caller can retry.
+/// A failed abort leaves the old lease claimed; it still expires and `DELETE` still works.
+async fn abort_claim(state: &State, claimed: Option<&LeaseRecord>) {
+    if let Some(old) = claimed {
+        if let Err(e) = state.store.abort_supersede(&old.lease_id).await {
+            tracing::error!(lease_id = %old.lease_id, %e, "supersede claim abort failed");
+        }
+    }
 }
 
 async fn handle_delete_lease(
@@ -572,7 +642,8 @@ async fn release(
             tracing::warn!(spiffe_id, lease_id, %err, "upstream revoke failed - locking runner");
             // The counter is the alert, so it fires either way; the audit says whether the lock held.
             state.metrics.lockouts_total.fetch_add(1, Ordering::Relaxed);
-            match state.store.mark_runner_locked(spiffe_id).await {
+            // Lock the lease's owner, not the caller-supplied id (hardening: they match today).
+            match state.store.mark_runner_locked(&lease.spiffe_id).await {
                 Ok(()) => (false, "lockout", Some("revoke-failed")),
                 Err(e) => {
                     tracing::error!(spiffe_id, lease_id, %e, "lockout store write failed");

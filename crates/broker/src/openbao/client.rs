@@ -23,6 +23,9 @@ pub enum OpenBaoClientError {
     Http(String),
     #[error("openbao api error (status {status}): {message}")]
     Api { status: u16, message: String },
+    /// A KV v2 check-and-set write lost: the stored version is not the one the caller read.
+    #[error("openbao check-and-set conflict")]
+    CasConflict,
     #[error("transit error: {0}")]
     Transit(String),
     #[error("serialization error: {0}")]
@@ -664,6 +667,29 @@ impl OpenBaoClient {
         mount: &str,
         path: &str,
     ) -> Result<Option<serde_json::Value>, OpenBaoClientError> {
+        Ok(self.kv_read_inner(mount, path).await?.map(|(data, _)| data))
+    }
+
+    /// Like `kv_read`, also returning the KV v2 version, to pass to `kv_write_cas`.
+    pub async fn kv_read_versioned(
+        &self,
+        mount: &str,
+        path: &str,
+    ) -> Result<Option<(serde_json::Value, u64)>, OpenBaoClientError> {
+        let Some((data, version)) = self.kv_read_inner(mount, path).await? else {
+            return Ok(None);
+        };
+        let version = version.ok_or_else(|| {
+            OpenBaoClientError::Serialization("kv read response has no version".into())
+        })?;
+        Ok(Some((data, version)))
+    }
+
+    async fn kv_read_inner(
+        &self,
+        mount: &str,
+        path: &str,
+    ) -> Result<Option<(serde_json::Value, Option<u64>)>, OpenBaoClientError> {
         let mount = mount.trim_matches('/');
         let path = path.trim_matches('/');
         let url = format!("{}/v1/{}/data/{}", self.base_url, mount, path);
@@ -709,9 +735,16 @@ impl OpenBaoClient {
             .await
             .map_err(|e| OpenBaoClientError::Serialization(e.to_string()))?;
 
-        let data = resp_json.get("data").and_then(|d| d.get("data")).cloned();
+        let Some(data) = resp_json.get("data").and_then(|d| d.get("data")).cloned() else {
+            return Ok(None);
+        };
+        let version = resp_json
+            .get("data")
+            .and_then(|d| d.get("metadata"))
+            .and_then(|m| m.get("version"))
+            .and_then(|v| v.as_u64());
 
-        Ok(data)
+        Ok(Some((data, version)))
     }
 
     /// Writes data to OpenBao KV v2 secret engine at `v1/{mount}/data/{path}`.
@@ -721,13 +754,28 @@ impl OpenBaoClient {
         path: &str,
         data: serde_json::Value,
     ) -> Result<(), OpenBaoClientError> {
+        self.kv_write_cas(mount, path, data, None).await
+    }
+
+    /// Writes with the KV v2 `cas` option: the write succeeds only when the stored version
+    /// equals `cas` (`0` means the key must not exist). A lost race is `CasConflict`.
+    pub async fn kv_write_cas(
+        &self,
+        mount: &str,
+        path: &str,
+        data: serde_json::Value,
+        cas: Option<u64>,
+    ) -> Result<(), OpenBaoClientError> {
         let mount = mount.trim_matches('/');
         let path = path.trim_matches('/');
         let url = format!("{}/v1/{}/data/{}", self.base_url, mount, path);
 
-        let body = json!({
+        let mut body = json!({
             "data": data,
         });
+        if let Some(cas) = cas {
+            body["options"] = json!({ "cas": cas });
+        }
 
         let token = self.get_token().await?;
         let resp = self
@@ -757,6 +805,12 @@ impl OpenBaoClient {
         let status = resp.status();
         if !status.is_success() {
             let err_text = resp.text().await.unwrap_or_default();
+            if cas.is_some()
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && err_text.contains("check-and-set")
+            {
+                return Err(OpenBaoClientError::CasConflict);
+            }
             return Err(OpenBaoClientError::Api {
                 status: status.as_u16(),
                 message: err_text,
