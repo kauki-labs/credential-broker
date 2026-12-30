@@ -102,7 +102,9 @@ impl SourceRegistry {
 }
 
 /// An active or historical lease record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` redacts `upstream_handle`: for some sources it is the raw token (INV-2).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {
     pub lease_id: String,
     pub spiffe_id: String,
@@ -112,6 +114,33 @@ pub struct LeaseRecord {
     pub expires_at: Option<u64>,
     pub revocable: bool,
     pub revoked: bool,
+    /// Sandy profile the lease was minted for; `None` is the legacy empty profile.
+    /// Defaulted so records stored before this field existed still load.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Run id from the mint request, for audit lines of later revokes and lockouts.
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+impl std::fmt::Debug for LeaseRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseRecord")
+            .field("lease_id", &self.lease_id)
+            .field("spiffe_id", &self.spiffe_id)
+            .field("target", &self.target)
+            .field("source", &self.source)
+            .field(
+                "upstream_handle",
+                &self.upstream_handle.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("revocable", &self.revocable)
+            .field("revoked", &self.revoked)
+            .field("profile", &self.profile)
+            .field("run_id", &self.run_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +150,9 @@ pub enum StoreError {
 }
 
 /// Storage interface for active lease records and runner lockout states.
+///
+/// The lockout methods take the bare SPIFFE id: a lock covers every profile of the runner,
+/// because the profile is caller-asserted and a per-profile lock could be dodged by renaming it.
 pub trait LeaseStore: Send + Sync {
     fn put<'a>(&'a self, lease: LeaseRecord) -> BoxFuture<'a, Result<(), StoreError>>;
     fn get<'a>(

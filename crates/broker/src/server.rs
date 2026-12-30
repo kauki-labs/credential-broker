@@ -1,4 +1,10 @@
-//! The mTLS HTTP lease server: `POST /v1/leases` and `DELETE /v1/leases/{id}`.
+//! The mTLS HTTP lease server: `POST /v1/leases` (with optional `supersedes`),
+//! `GET /v1/leases/{id}` (revalidate, no upstream call) and `DELETE /v1/leases/{id}`.
+
+// Declared here rather than in `lib.rs` to keep Block 2 inside its write-set.
+#[path = "revalidate.rs"]
+mod revalidate;
+
 use std::{
     convert::Infallible,
     io,
@@ -26,6 +32,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use x509_parser::extensions::GeneralName;
 
+use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Verdict};
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
     policy::Policy,
@@ -83,6 +90,9 @@ pub enum SpiffeAuthResult {
 
 /// Extracts a SPIFFE identity exclusively from X.509 SubjectAlternativeName URI entries matching prefix.
 /// Requires exact count == 1 matching SPIFFE URI. CN is completely ignored.
+///
+/// A matching URI with a NUL byte is `InvalidCert`: no valid SPIFFE id contains one, and a
+/// malformed id must not reach store keys, lockout hashes or audit lines.
 pub fn extract_spiffe_identity(cert: &CertificateDer<'_>, prefix: &str) -> SpiffeAuthResult {
     let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert.as_ref()) else {
         return SpiffeAuthResult::InvalidCert;
@@ -102,6 +112,7 @@ pub fn extract_spiffe_identity(cert: &CertificateDer<'_>, prefix: &str) -> Spiff
         }
     }
     match matching.len() {
+        1 if matching[0].contains('\0') => SpiffeAuthResult::InvalidCert,
         1 => SpiffeAuthResult::Identified(matching.remove(0)),
         0 => SpiffeAuthResult::NoSpiffeSan,
         _ => SpiffeAuthResult::MultipleSpiffeSans,
@@ -114,6 +125,8 @@ pub struct Metrics {
     pub minted_total: AtomicU64,
     pub revoked_total: AtomicU64,
     pub denials_total: AtomicU64,
+    /// Runner lockouts after a failed upstream release; an alert source.
+    pub lockouts_total: AtomicU64,
 }
 
 pub struct State {
@@ -148,9 +161,19 @@ struct CreateLeaseBody {
     scope_narrow: Option<serde_json::Value>,
     run_id: Option<String>,
     profile: Option<String>,
+    /// A lease of the same identity and profile to release once the new lease exists.
+    supersedes: Option<String>,
 }
 
 const MAX_FIELD_LEN: usize = 64;
+
+/// A lease id as `generate_lease_id` makes it: `lease-` and 32 lowercase hex. Anything else is
+/// unknown, and never reaches the store's `leases/<id>` path.
+fn valid_lease_id(v: &str) -> bool {
+    v.strip_prefix("lease-").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
 
 /// `run_id`: 1 to 64 chars of `A-Za-z0-9_-`.
 fn valid_run_id(v: &str) -> bool {
@@ -247,7 +270,62 @@ async fn handle_post_lease(
         return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
     }
 
-    // 1. Check if runner is locked out
+    // 0. `supersedes`: refuse before any mint, so a refusal changes nothing upstream.
+    let superseded = match parsed_body.supersedes.as_deref() {
+        None => None,
+        Some(old_id) => {
+            let check = if valid_lease_id(old_id) {
+                check_supersede(
+                    state.store.as_ref(),
+                    spiffe_id,
+                    old_id,
+                    profile.as_deref(),
+                    now_secs(),
+                )
+                .await
+            } else {
+                Ok(SupersedeCheck::NotFound)
+            };
+            let refusal = match check {
+                // The old lease stays live until the new one is stored and audited.
+                Ok(SupersedeCheck::Allowed(old)) => Ok(old),
+                Ok(SupersedeCheck::NotFound) => Err((StatusCode::NOT_FOUND, "not-found")),
+                Ok(SupersedeCheck::ProfileMismatch) => {
+                    Err((StatusCode::BAD_REQUEST, "supersedes-profile-mismatch"))
+                }
+                Ok(SupersedeCheck::Gone) => Err((StatusCode::GONE, "superseded-lease-gone")),
+                Err(e) => {
+                    tracing::error!(%e, "lease store read failed on supersedes");
+                    return reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": "store-failed"}),
+                    );
+                }
+            };
+            match refusal {
+                Ok(old) => Some(old),
+                Err((status, code)) => {
+                    state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
+                    let _ = state.audit.record(&AuditEvent {
+                        ts: current_timestamp(),
+                        trace_id,
+                        spiffe_id: spiffe_id.to_string(),
+                        target: parsed_body.target,
+                        lease_id: None,
+                        action: "mint".to_string(),
+                        outcome: "denied".to_string(),
+                        reason: Some(code.to_string()),
+                        run_id,
+                        profile,
+                    });
+                    return reply(status, json!({"error": code}));
+                }
+            }
+        }
+    };
+
+    // 1. Check if runner is locked out. Per runner, not per profile: the profile is
+    // caller-asserted, so a per-profile lock could be dodged by sending another name.
     if state
         .store
         .is_runner_locked(spiffe_id)
@@ -358,6 +436,8 @@ async fn handle_post_lease(
         expires_at: minted.expires_at,
         revocable: minted.revocable,
         revoked: false,
+        profile: profile.clone(),
+        run_id: run_id.clone(),
     };
 
     if let Err(e) = state.store.put(record).await {
@@ -400,6 +480,20 @@ async fn handle_post_lease(
     }
 
     state.metrics.minted_total.fetch_add(1, Ordering::Relaxed);
+
+    // 9. Release the superseded lease. A failure locks the runner (via `release`) but the
+    // new lease is still returned: it is stored, audited and revocable.
+    if let Some(old) = superseded {
+        release(
+            state,
+            spiffe_id,
+            audit_event.trace_id.clone(),
+            old,
+            Some("superseded"),
+        )
+        .await;
+    }
+
     reply(
         StatusCode::CREATED,
         json!({
@@ -435,6 +529,27 @@ async fn handle_delete_lease(
             .expect("valid response");
     }
 
+    if release(state, spiffe_id, trace_id, lease, None).await {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .expect("valid response")
+    } else {
+        reply(StatusCode::BAD_GATEWAY, json!({"error": "revoke-failed"}))
+    }
+}
+
+/// Revokes `lease` upstream and marks it revoked; `false` when the upstream refused.
+///
+/// A refusal locks the runner for every profile and increments `lockouts_total`. Audit lines
+/// carry the lease's recorded `run_id` and `profile`; neither is part of the lockout key.
+async fn release(
+    state: &State,
+    spiffe_id: &str,
+    trace_id: Option<String>,
+    lease: LeaseRecord,
+    reason: Option<&str>,
+) -> bool {
     let source = state.sources.get(&lease.source);
     let revoke_res = if lease.revocable {
         if let (Some(source), Some(handle)) = (source, &lease.upstream_handle) {
@@ -446,43 +561,79 @@ async fn handle_delete_lease(
         Ok(())
     };
 
-    match revoke_res {
+    let lease_id = lease.lease_id.as_str();
+    let (released, outcome, reason) = match revoke_res {
         Ok(()) => {
             let _ = state.store.mark_revoked(lease_id).await;
             state.metrics.revoked_total.fetch_add(1, Ordering::Relaxed);
-            let _ = state.audit.record(&AuditEvent {
-                ts: current_timestamp(),
-                trace_id,
-                spiffe_id: spiffe_id.to_string(),
-                target: lease.target,
-                lease_id: Some(lease_id.to_string()),
-                action: "revoke".to_string(),
-                outcome: "ok".to_string(),
-                reason: None,
-                run_id: None,
-                profile: None,
-            });
-            Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .body(Full::new(Bytes::new()))
-                .expect("valid response")
+            (true, "ok", reason)
         }
         Err(err) => {
             tracing::warn!(spiffe_id, lease_id, %err, "upstream revoke failed - locking runner");
-            let _ = state.store.mark_runner_locked(spiffe_id).await;
-            let _ = state.audit.record(&AuditEvent {
-                ts: current_timestamp(),
-                trace_id,
-                spiffe_id: spiffe_id.to_string(),
-                target: lease.target,
-                lease_id: Some(lease_id.to_string()),
-                action: "revoke".to_string(),
-                outcome: "lockout".to_string(),
-                reason: Some("revoke-failed".to_string()),
-                run_id: None,
-                profile: None,
-            });
-            reply(StatusCode::BAD_GATEWAY, json!({"error": "revoke-failed"}))
+            // The counter is the alert, so it fires either way; the audit says whether the lock held.
+            state.metrics.lockouts_total.fetch_add(1, Ordering::Relaxed);
+            match state.store.mark_runner_locked(spiffe_id).await {
+                Ok(()) => (false, "lockout", Some("revoke-failed")),
+                Err(e) => {
+                    tracing::error!(spiffe_id, lease_id, %e, "lockout store write failed");
+                    (false, "lockout-failed", Some("revoke-failed"))
+                }
+            }
+        }
+    };
+    let _ = state.audit.record(&AuditEvent {
+        ts: current_timestamp(),
+        trace_id,
+        spiffe_id: spiffe_id.to_string(),
+        target: lease.target.clone(),
+        lease_id: Some(lease.lease_id.clone()),
+        action: "revoke".to_string(),
+        outcome: outcome.to_string(),
+        reason: reason.map(str::to_owned),
+        run_id: lease.run_id.clone(),
+        profile: lease.profile.clone(),
+    });
+    released
+}
+
+/// `GET /v1/leases/{id}`: re-runs ownership, revoked/expired, lockout and policy checks.
+/// Makes no upstream call (INV-6) and never returns the credential.
+async fn handle_get_lease(state: &State, spiffe_id: &str, lease_id: &str) -> Response<Full<Bytes>> {
+    if !valid_lease_id(lease_id) {
+        return reply(StatusCode::NOT_FOUND, json!({"error": "not-found"}));
+    }
+    let verdict = revalidate(
+        &state.policy,
+        state.store.as_ref(),
+        spiffe_id,
+        lease_id,
+        now_secs(),
+    )
+    .await;
+    match verdict {
+        Ok(Verdict::Active(record)) => reply(
+            StatusCode::OK,
+            json!({
+                "lease_id": record.lease_id,
+                "expires_at": record.expires_at,
+                "state": "active",
+            }),
+        ),
+        Ok(Verdict::NotFound) => reply(StatusCode::NOT_FOUND, json!({"error": "not-found"})),
+        Ok(Verdict::Gone) => reply(StatusCode::GONE, json!({"reason": "gone"})),
+        Ok(Verdict::RunnerLocked) => {
+            reply(StatusCode::FORBIDDEN, json!({"reason": "runner-locked"}))
+        }
+        Ok(Verdict::PolicyDenied) => {
+            reply(StatusCode::FORBIDDEN, json!({"reason": "policy-denied"}))
+        }
+        // Fail closed: a broker error is never a `200` (INV-4).
+        Err(e) => {
+            tracing::error!(%e, "lease store read failed on revalidate");
+            reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "store-failed"}),
+            )
         }
     }
 }
@@ -491,6 +642,7 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
     let minted = state.metrics.minted_total.load(Ordering::Relaxed);
     let revoked = state.metrics.revoked_total.load(Ordering::Relaxed);
     let denials = state.metrics.denials_total.load(Ordering::Relaxed);
+    let lockouts = state.metrics.lockouts_total.load(Ordering::Relaxed);
 
     let body = format!(
         "# HELP credbroker_leases_minted_total Total leases minted\n\
@@ -501,8 +653,11 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
          credbroker_leases_revoked_total {}\n\
          # HELP credbroker_denials_total Total requests denied\n\
          # TYPE credbroker_denials_total counter\n\
-         credbroker_denials_total {}\n",
-        minted, revoked, denials
+         credbroker_denials_total {}\n\
+         # HELP credbroker_lockouts_total Runners locked after a failed upstream release\n\
+         # TYPE credbroker_lockouts_total counter\n\
+         credbroker_lockouts_total {}\n",
+        minted, revoked, denials, lockouts
     );
 
     Response::builder()
@@ -539,6 +694,8 @@ async fn handle(
             return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
         };
         handle_post_lease(&state, &spiffe_id, trace_id, traceparent, req).await
+    } else if req.method() == Method::GET && path.starts_with("/v1/leases/") {
+        handle_get_lease(&state, &spiffe_id, &path["/v1/leases/".len()..]).await
     } else if req.method() == Method::DELETE && path.starts_with("/v1/leases/") {
         let lease_id = &path["/v1/leases/".len()..];
         if lease_id.is_empty() {
@@ -617,5 +774,40 @@ pub async fn serve_with_prefix(
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod spiffe_san {
+    use rcgen::{CertificateParams, KeyPair, SanType};
+
+    use super::*;
+
+    fn cert_with_uri(uri: &str) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+        params
+            .subject_alt_names
+            .push(SanType::URI(uri.to_string().try_into().expect("ia5 uri")));
+        let key = KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("self sign").der().clone()
+    }
+
+    #[test]
+    fn extract_spiffe_identity_should_identify_when_uri_is_plain() {
+        let cert = cert_with_uri("spiffe://kauki.xyz/runner/a");
+        assert_eq!(
+            extract_spiffe_identity(&cert, DEFAULT_SPIFFE_PREFIX),
+            SpiffeAuthResult::Identified("spiffe://kauki.xyz/runner/a".into())
+        );
+    }
+
+    /// No valid SPIFFE id contains a NUL; refuse it before it reaches store keys or audit lines.
+    #[test]
+    fn extract_spiffe_identity_should_refuse_when_uri_contains_nul() {
+        let cert = cert_with_uri("spiffe://kauki.xyz/runner/a\0dev");
+        assert_eq!(
+            extract_spiffe_identity(&cert, DEFAULT_SPIFFE_PREFIX),
+            SpiffeAuthResult::InvalidCert
+        );
     }
 }
