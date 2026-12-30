@@ -121,6 +121,7 @@ impl Ca {
 #[derive(Clone)]
 struct FakeUpstream {
     fail_revoke: Arc<AtomicBool>,
+    fail_mint: Arc<AtomicBool>,
     /// Lifetime of minted tokens; a negative value mints an already-expired token.
     lifetime_secs: Arc<std::sync::atomic::AtomicI64>,
     /// Delay inside `mint`, to widen the window in which concurrent supersedes overlap.
@@ -134,6 +135,7 @@ impl FakeUpstream {
     fn new() -> Self {
         Self {
             fail_revoke: Arc::new(AtomicBool::new(false)),
+            fail_mint: Arc::new(AtomicBool::new(false)),
             lifetime_secs: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             mint_delay_ms: Arc::new(AtomicU64::new(0)),
             mint_count: Arc::new(AtomicUsize::new(0)),
@@ -176,6 +178,9 @@ impl CredentialSource for FakeUpstream {
             let delay = self.mint_delay_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if self.fail_mint.load(Ordering::SeqCst) {
+                return Err(SourceError::Upstream("upstream refused".into()));
             }
             let n = self.mint_count.fetch_add(1, Ordering::SeqCst);
             let lifetime = match self.lifetime_secs.load(Ordering::SeqCst) {
@@ -544,22 +549,13 @@ async fn test_adversarial_supersede_claim_is_dropped_when_mint_fails() {
         .await;
     let old_id = lease_id(&old);
 
-    // Scope widening is refused after the old lease check and before the mint.
-    let (status, _) = broker
-        .mint(
-            &pilot,
-            json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id,
-                   "scope_narrow": {"repos": ["other"]}}),
-        )
-        .await;
-    assert_eq!(status, 403);
-    let (status, resp) = broker
-        .mint(
-            &pilot,
-            json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id}),
-        )
-        .await;
-    assert_eq!(status, 201, "retry after a refused supersede works: {resp}");
+    upstream.fail_mint.store(true, Ordering::SeqCst);
+    let body = json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id});
+    let (status, _) = broker.mint(&pilot, body.clone()).await;
+    assert_eq!(status, 502, "mint failure after the claim");
+    upstream.fail_mint.store(false, Ordering::SeqCst);
+    let (status, resp) = broker.mint(&pilot, body).await;
+    assert_eq!(status, 201, "retry after a failed mint works: {resp}");
 }
 
 /// The profile is caller-asserted, so a lock under one profile stops the runner for every profile.
