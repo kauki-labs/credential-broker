@@ -34,9 +34,12 @@ flowchart LR
 | `openrouter` | spend-capped OpenRouter key | `--openrouter-api-base`, `--openrouter-kv-path`, `--openrouter-kv-field` |
 | `kaneo` | Kaneo API key for a service user | `--kaneo-api-base` / `KANEO_API_BASE`, `--kaneo-kv-path` / `KANEO_KV_PATH` (KV fields `email`, `password`) |
 
-The `kaneo` scope takes `project`, `issue` and `name`. The source carries `project` and `issue` but
-does not enforce them in the Kaneo call; the sandy proxy route rule does. Kaneo floors key expiry at
-one day, so revoke is the real bound. See [the decision](docs/decisions/kaneo-source-service-user.md).
+The `kaneo` scope takes `project`, `issue` and `name`. The source checks the pin only against the
+policy rule: a request can never change or drop a pinned `project` or `issue`. It does not send the
+pin to Kaneo and the broker does not return it. One project, one issue and the no-Done rule are
+enforced by the sandy proxy route allow-list, which takes the pin from sandy's own run
+configuration. Without that rule the minted key carries the service user's full role. Kaneo floors
+key expiry at one day, so revoke is the real bound. See [the decision](docs/decisions/kaneo-source-service-user.md).
 
 ## Security Properties
 

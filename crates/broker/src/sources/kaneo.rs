@@ -184,9 +184,33 @@ impl KaneoLeaseSource {
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.is_empty())
                 .map(str::to_string)
-                .ok_or_else(|| SourceError::Upstream(format!("missing '{}' in kaneo response", k)))
         };
-        Ok((field("id")?, field("key")?))
+        match (field("id"), field("key")) {
+            (Some(id), Some(key)) => Ok((id, key)),
+            (id, _) => {
+                // A key exists upstream that nobody holds: delete it before failing.
+                if let Some(id) = id {
+                    let _ = self.delete_key(session, &id).await;
+                }
+                Err(SourceError::Upstream(
+                    "missing 'id' or 'key' in kaneo response".into(),
+                ))
+            }
+        }
+    }
+
+    async fn delete_key(
+        &self,
+        session: &str,
+        key_id: &str,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        self.http_client
+            .post(format!("{}/api/auth/api-key/delete", self.api_base))
+            .header("Authorization", format!("Bearer {}", session))
+            .header("User-Agent", "credential-broker")
+            .json(&json!({"keyId": key_id}))
+            .send()
+            .await
     }
 
     async fn delete_and_probe(
@@ -196,17 +220,9 @@ impl KaneoLeaseSource {
         key_id: &str,
     ) -> Result<(), SourceError> {
         let secrets = [user.password.as_str(), session, key_id];
-        let resp = self
-            .http_client
-            .post(format!("{}/api/auth/api-key/delete", self.api_base))
-            .header("Authorization", format!("Bearer {}", session))
-            .header("User-Agent", "credential-broker")
-            .json(&json!({"keyId": key_id}))
-            .send()
-            .await
-            .map_err(|e| {
-                SourceError::RevokeFailed(format!("kaneo delete request failed: {}", e))
-            })?;
+        let resp = self.delete_key(session, key_id).await.map_err(|e| {
+            SourceError::RevokeFailed(format!("kaneo delete request failed: {}", e))
+        })?;
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
             let text = resp.text().await.unwrap_or_default();
@@ -249,6 +265,8 @@ impl KaneoLeaseSource {
 }
 
 /// Key ids from `api-key/list`, which better-auth returns as an array or wrapped in an object.
+/// Fails closed when an item has no string `id` or `total` says the page is partial, so the
+/// probe never reports a key gone that it could not see.
 fn listed_key_ids(body: &serde_json::Value) -> Result<Vec<String>, SourceError> {
     let list = body.as_array().or_else(|| {
         ["apiKeys", "keys", "data"]
@@ -257,10 +275,23 @@ fn listed_key_ids(body: &serde_json::Value) -> Result<Vec<String>, SourceError> 
     });
     let list =
         list.ok_or_else(|| SourceError::Upstream("unrecognized kaneo key list response".into()))?;
-    Ok(list
-        .iter()
-        .filter_map(|k| k.get("id").and_then(|v| v.as_str()).map(str::to_string))
-        .collect())
+    if body
+        .get("total")
+        .and_then(|t| t.as_u64())
+        .is_some_and(|t| t > list.len() as u64)
+    {
+        return Err(SourceError::Upstream(
+            "kaneo key list is partial (total exceeds items returned)".into(),
+        ));
+    }
+    list.iter()
+        .map(|k| {
+            k.get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| SourceError::Upstream("kaneo key list item has no id".into()))
+        })
+        .collect()
 }
 
 fn pin_value(
@@ -297,8 +328,13 @@ impl CredentialSource for KaneoLeaseSource {
         }
         pin_value(obj, "project")?;
         pin_value(obj, "issue")?;
-        if obj.get("name").is_some_and(|v| !v.is_string()) {
-            return Err(PolicyError::Invalid("kaneo 'name' must be a string".into()));
+        if obj
+            .get("name")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        {
+            return Err(PolicyError::Invalid(
+                "kaneo 'name' must be a non-empty string".into(),
+            ));
         }
         Ok(())
     }
@@ -335,7 +371,10 @@ impl CredentialSource for KaneoLeaseSource {
             merged_obj.insert(key.into(), json!(req));
         }
         if let Some(name) = narrow_obj.get("name") {
-            let name = name.as_str().ok_or(Denied::ScopeWidening)?;
+            let name = name
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(Denied::ScopeWidening)?;
             merged_obj.insert("name".into(), json!(name));
         }
         Ok(merged)
@@ -353,6 +392,9 @@ impl CredentialSource for KaneoLeaseSource {
                 .unwrap_or_default()
                 .as_secs();
             let ttl = if ttl_secs > 0 { ttl_secs } else { 3600 };
+            let expires_at = now
+                .checked_add(ttl)
+                .ok_or_else(|| SourceError::Upstream("ttl too large".into()))?;
             let name = scope
                 .get("name")
                 .and_then(|n| n.as_str())
@@ -365,7 +407,7 @@ impl CredentialSource for KaneoLeaseSource {
 
             Ok(MintedLease {
                 token: key,
-                expires_at: Some(now + ttl),
+                expires_at: Some(expires_at),
                 upstream_handle: Some(id),
                 revocable: true,
             })
@@ -411,6 +453,7 @@ mod tests {
         assert!(s.validate_scope(&json!({"project": ""})).is_err());
         assert!(s.validate_scope(&json!({"issue": 1})).is_err());
         assert!(s.validate_scope(&json!({"name": 1})).is_err());
+        assert!(s.validate_scope(&json!({"name": ""})).is_err());
         assert!(s.validate_scope(&json!({"other": "x"})).is_err());
         assert!(s.validate_scope(&json!("str")).is_err());
     }
@@ -435,6 +478,7 @@ mod tests {
             json!({"issue": ""}),
             json!({"issue": 3}),
             json!({"name": 3}),
+            json!({"name": ""}),
             json!({"extra": 1}),
             json!("str"),
         ] {
@@ -457,5 +501,8 @@ mod tests {
             vec!["a"]
         );
         assert!(listed_key_ids(&json!({"oops": 1})).is_err());
+        assert!(listed_key_ids(&json!([{"id": "a"}, {"keyId": "b"}])).is_err());
+        assert!(listed_key_ids(&json!({"apiKeys": [{"id": "a"}], "total": 2})).is_err());
+        assert!(listed_key_ids(&json!({"apiKeys": [{"id": "a"}], "total": 1})).is_ok());
     }
 }

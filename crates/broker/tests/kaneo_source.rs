@@ -302,6 +302,8 @@ struct KaneoFlags {
     keep_on_delete: Arc<AtomicBool>,
     /// sign-out answers 500 (must be ignored by the source).
     broken_sign_out: Arc<AtomicBool>,
+    /// api-key/list shape: 0 normal, 1 items carry `keyId` not `id`, 2 `total` exceeds the items.
+    list_mode: Arc<AtomicUsize>,
 }
 
 struct FakeKaneoServer {
@@ -484,6 +486,12 @@ async fn handle_fake_kaneo(
         let id = format!("keyid-{}", n);
         let key = format!("{}{}", KEY_PREFIX, n);
         st.keys.insert(id.clone(), key.clone());
+        if body["name"] == "drop-key" {
+            return Ok(kaneo_reply(
+                StatusCode::OK,
+                json!({"id": id, "name": body["name"], "enabled": true}),
+            ));
+        }
         return Ok(kaneo_reply(
             StatusCode::OK,
             json!({"id": id, "key": key, "name": body["name"], "enabled": true}),
@@ -508,11 +516,21 @@ async fn handle_fake_kaneo(
 
     if method == Method::GET && path == "/api/auth/api-key/list" {
         let st = state.lock().unwrap();
+        let mode = flags.list_mode.load(Ordering::SeqCst);
         let list: Vec<_> = st
             .keys
             .keys()
-            .map(|id| json!({"id": id, "enabled": true}))
+            .map(|id| match mode {
+                1 => json!({"keyId": id}),
+                _ => json!({"id": id, "enabled": true}),
+            })
             .collect();
+        if mode == 2 {
+            return Ok(kaneo_reply(
+                StatusCode::OK,
+                json!({"apiKeys": list, "total": list.len() + 1}),
+            ));
+        }
         return Ok(kaneo_reply(StatusCode::OK, json!(list)));
     }
 
@@ -934,4 +952,94 @@ async fn test_kaneo_revoke_probe_error_text() {
             .contains("revoke probe failed: key still present"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn test_kaneo_probe_fails_closed_on_items_without_id() {
+    let rig = Rig::new().await;
+    let (broker, cert, key) = rig.broker(r#"{"project":"p"}"#, 600).await;
+    let (status, resp) = mint(&broker, &cert, &key, json!({})).await;
+    assert_eq!(status, 201);
+    let lease_id = resp["lease_id"].as_str().unwrap().to_string();
+
+    rig.fake.flags.keep_on_delete.store(true, Ordering::SeqCst);
+    rig.fake.flags.list_mode.store(1, Ordering::SeqCst);
+    let (status, resp) = broker
+        .request(
+            Some((&cert, &key)),
+            "DELETE",
+            &format!("/v1/leases/{lease_id}"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 502, "{:?}", resp);
+    assert!(broker.lease_store.is_runner_locked(RUNNER).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_kaneo_probe_fails_closed_on_paginated_list() {
+    let rig = Rig::new().await;
+    let minted = rig.source.mint(&json!({}), 600).await.unwrap();
+    rig.fake.flags.list_mode.store(2, Ordering::SeqCst);
+    let err = rig
+        .source
+        .revoke(minted.upstream_handle.as_deref().unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_kaneo_create_without_key_deletes_the_orphan() {
+    let rig = Rig::new().await;
+    let err = rig
+        .source
+        .mint(&json!({"name": "drop-key"}), 600)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
+    assert!(
+        rig.fake.key_ids().is_empty(),
+        "orphaned key must be deleted"
+    );
+}
+
+#[tokio::test]
+async fn test_kaneo_signs_out_after_failed_create_and_after_revoke() {
+    let rig = Rig::new().await;
+    rig.fake.flags.echo_error.store(true, Ordering::SeqCst);
+    rig.source.mint(&json!({}), 600).await.unwrap_err();
+    assert_eq!(rig.fake.state.lock().unwrap().sign_out_count, 1);
+    assert!(rig.fake.state.lock().unwrap().sessions.is_empty());
+
+    rig.fake.flags.echo_error.store(false, Ordering::SeqCst);
+    let minted = rig.source.mint(&json!({}), 600).await.unwrap();
+    assert_eq!(rig.fake.state.lock().unwrap().sign_out_count, 2);
+    rig.source
+        .revoke(minted.upstream_handle.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rig.fake.state.lock().unwrap().sign_out_count, 3);
+    assert!(rig.fake.state.lock().unwrap().sessions.is_empty());
+}
+
+#[tokio::test]
+async fn test_kaneo_empty_name_rejected_at_startup_and_narrowing() {
+    let rig = Rig::new().await;
+    let e = registry_error(&rig, r#"{"name":""}"#);
+    assert!(e.contains("name"), "{e}");
+    let (broker, cert, key) = rig.broker(r#"{}"#, 600).await;
+    let (status, resp) = mint(&broker, &cert, &key, json!({"name": ""})).await;
+    assert_eq!(status, 403);
+    assert_eq!(resp["error"], "scope-widening");
+}
+
+#[tokio::test]
+async fn test_kaneo_mint_rejects_ttl_overflow() {
+    let rig = Rig::new().await;
+    let err = rig.source.mint(&json!({}), u64::MAX).await.unwrap_err();
+    assert!(err.to_string().contains("ttl too large"), "{err}");
+    assert_eq!(rig.fake.state.lock().unwrap().sign_in_count, 0);
 }

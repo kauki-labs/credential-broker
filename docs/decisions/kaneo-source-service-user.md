@@ -25,9 +25,12 @@ known, so the probe cannot call Kaneo with it).
   locks the runner out.
 - A key carries the full role of the service user. Give that user the least role that lets agents
   read and comment.
-- Pinning to one project and issue, and the no-Done rule, are not enforceable by a Kaneo key. The
-  scope carries `project` and `issue` (plus `name`) so the sandy proxy route allow-list can check
-  them; the source itself does not.
+- A Kaneo key cannot name a project or issue, and `task: update` includes the status change. The
+  source validates `project` and `issue` only against the policy rule (a request can never change
+  or drop a pin). It does not send the pin to Kaneo and the broker keeps no scope on the lease and
+  returns none in the mint reply. Enforcing one project, one issue and the no-Done rule is the sandy
+  proxy route allow-list, which gets the pin from sandy's own run configuration. Without that rule
+  the minted key carries the service user's full role.
 - Narrowing only keeps or tightens: a pinned `project` or `issue` cannot change, an unpinned one
   may be set by the request, unknown keys are refused.
 
