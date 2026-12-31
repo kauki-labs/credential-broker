@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kauki.xyz/schemas/credential-broker/lease-v2.schema.json",
+  "title": "Credential Broker Lease v2 Wire Contract",
+  "description": "Additive v2 request/response schema for POST /v1/leases, backward-compatible with v1 responses that omit route.",
+  "$defs": {
+    "MemoryMount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bank", "mode"],
+      "properties": {
+        "bank": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["ro", "rw"]
+        }
+      }
+    },
+    "ScopeNarrow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "mounts": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/MemoryMount" }
+        }
+      }
+    },
+    "DeliveryMode": {
+      "type": "string",
+      "enum": ["direct", "round_robin", "mint", "pass_through"]
+    },
+    "InjectionSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["header_name"],
+      "properties": {
+        "header_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+        },
+        "scheme": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "extra_headers": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        }
+      }
+    },
+    "RouteSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["upstream_url", "delivery_mode"],
+      "properties": {
+        "upstream_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^\\s/?#@]+(:[0-9]{1,5})?(/[^\\s?#]*)?$"
+        },
+        "delivery_mode": { "$ref": "#/$defs/DeliveryMode" },
+        "injection": {
+          "oneOf": [
+            { "$ref": "#/$defs/InjectionSpec" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "delivery_mode": { "const": "pass_through" } }
+          },
+          "then": {
+            "properties": { "injection": { "type": "null" } }
+          },
+          "else": {
+            "required": ["injection"],
+            "properties": { "injection": { "$ref": "#/$defs/InjectionSpec" } }
+          }
+        }
+      ]
+    },
+    "CreateLeaseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target"],
+      "properties": {
+        "target": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "scope_narrow": { "$ref": "#/$defs/ScopeNarrow" },
+        "scope": { "$ref": "#/$defs/ScopeNarrow" },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "supersedes": {
+          "type": "string",
+          "pattern": "^lease-[0-9a-f]{32}$"
+        }
+      }
+    },
+    "CreateLeaseResponse": {
+      "type": "object",
+      "required": ["lease_id", "token"],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "token": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "expires_at": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "route": { "$ref": "#/$defs/RouteSpec" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["route"],
+            "properties": {
+              "route": {
+                "properties": { "delivery_mode": { "const": "pass_through" } },
+                "required": ["delivery_mode"]
+              }
+            }
+          },
+          "then": {
+            "properties": { "token": { "type": "null" } }
+          },
+          "else": {
+            "properties": { "token": { "type": "string", "minLength": 1 } }
+          }
+        }
+      ]
+    },
+    "OpenBaoMemoryJwtClaims": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["iss", "aud", "jti", "sub", "trust_stamp", "mounts", "iat", "exp"],
+      "properties": {
+        "iss": { "const": "openbao:memory-token" },
+        "aud": { "const": "memory-sandbox" },
+        "jti": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sub": { "type": "string", "pattern": "^spiffe://kauki\\.xyz/runner/.+$" },
+        "run_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "trust_stamp": { "const": "untrusted" },
+        "mounts": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/MemoryMount" }
+        },
+        "iat": { "type": "integer", "minimum": 0 },
+        "exp": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
