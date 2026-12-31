@@ -105,6 +105,20 @@ pub struct Args {
     #[arg(long, env = "OPENROUTER_KV_FIELD", default_value = "key")]
     pub openrouter_kv_field: String,
 
+    /// Kaneo API base URL (overridable for testing)
+    #[cfg(feature = "kaneo")]
+    #[arg(
+        long,
+        env = "KANEO_API_BASE",
+        default_value = "https://kaneo.apps.int.kauki.xyz"
+    )]
+    pub kaneo_api_base: String,
+
+    /// KV path storing the Kaneo service user (fields `email` and `password`)
+    #[cfg(feature = "kaneo")]
+    #[arg(long, env = "KANEO_KV_PATH", default_value = "kaneo/service-user")]
+    pub kaneo_kv_path: String,
+
     /// Required SPIFFE URI SAN prefix
     #[arg(
         long,

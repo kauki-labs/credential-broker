@@ -2,13 +2,13 @@
 title: credential-broker overview
 kind: overview
 project: credential-broker
-updated: 2026-11-03
+updated: 2026-12-31
 ---
 
 # credential-broker
 
-A network service that issues short-lived, action-scoped credentials (GitHub, an LLM API, later
-others) to external runners (agents running their own models). It holds the long-lived keys in a
+A network service that issues short-lived, action-scoped credentials (GitHub, an LLM API, Kaneo,
+later others) to external runners (agents running their own models). It holds the long-lived keys in a
 dedicated OpenBao. A runner proves its identity, asks for one action on one target, and gets the
 credential in the mode that fits: A, a proxied call; B, a leased copy the broker revokes and
 rotates; C, an OIDC identity token. The broker hosts no LLM.

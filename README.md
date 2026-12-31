@@ -3,7 +3,7 @@
 [![PR](https://github.com/kauki-labs/credential-broker/actions/workflows/pr.yaml/badge.svg)](https://github.com/kauki-labs/credential-broker/actions/workflows/pr.yaml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 
-`credential-broker` issues short-lived, action-scoped credentials (GitHub App installation tokens and scoped OpenRouter keys) to external sandbox runners over mutual TLS. Long-lived signing keys stay inside OpenBao Transit (`exportable=false`); neither the broker nor any runner ever holds raw GitHub App private key material.
+`credential-broker` issues short-lived, action-scoped credentials (GitHub App installation tokens, scoped OpenRouter keys and short-lived Kaneo API keys) to external sandbox runners over mutual TLS. Long-lived signing keys stay inside OpenBao Transit (`exportable=false`); neither the broker nor any runner ever holds raw GitHub App private key material.
 
 ## Architecture
 
@@ -25,6 +25,21 @@ flowchart LR
   runner -->|DELETE /v1/leases/:id| broker
   broker -->|DELETE /installation/token| gh
 ```
+
+## Credential sources
+
+| Source | Mints | Config |
+|--------|-------|--------|
+| `github` | narrowed GitHub App installation token | `--github-app-id`, `--github-installation-id`, Transit key |
+| `openrouter` | spend-capped OpenRouter key | `--openrouter-api-base`, `--openrouter-kv-path`, `--openrouter-kv-field` |
+| `kaneo` | Kaneo API key for a service user | `--kaneo-api-base` / `KANEO_API_BASE`, `--kaneo-kv-path` / `KANEO_KV_PATH` (KV fields `email`, `password`) |
+
+The `kaneo` scope takes `project`, `issue` and `name`. The source checks the pin only against the
+policy rule: a request can never change or drop a pinned `project` or `issue`. It does not send the
+pin to Kaneo and the broker does not return it. One project, one issue and the no-Done rule are
+enforced by the sandy proxy route allow-list, which takes the pin from sandy's own run
+configuration. Without that rule the minted key carries the service user's full role. Kaneo floors
+key expiry at one day, so revoke is the real bound. The source is behind the default-on `kaneo` Cargo feature; build without it using `--no-default-features`, and a policy rule naming `kaneo` then fails at startup as an unknown source. See [the decision](docs/decisions/kaneo-source-service-user.md).
 
 ## Security Properties
 

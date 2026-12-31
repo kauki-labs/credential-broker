@@ -18,12 +18,26 @@ use crate::policy::{Denied, Policy, PolicyError};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A credential minted by a source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintedLease {
     pub token: String,
     pub expires_at: Option<u64>,
     pub upstream_handle: Option<String>,
     pub revocable: bool,
+}
+
+impl std::fmt::Debug for MintedLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedLease")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field(
+                "upstream_handle",
+                &self.upstream_handle.as_ref().map(|_| "<redacted>"),
+            )
+            .field("revocable", &self.revocable)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -337,4 +351,41 @@ pub fn validate_repo_write_narrowing(
         }
     }
     Ok(merged)
+}
+
+#[cfg(test)]
+mod minted_lease_tests {
+    use super::*;
+
+    #[test]
+    fn minted_lease_debug_should_redact_token_and_handle() {
+        let lease = MintedLease {
+            token: "secret".into(),
+            expires_at: Some(1),
+            upstream_handle: Some("handle-xyz".into()),
+            revocable: true,
+        };
+        let shown = format!("{:?}", lease);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("handle-xyz"), "{shown}");
+    }
+}
+
+#[cfg(all(test, not(feature = "kaneo")))]
+mod kaneo_feature_off_tests {
+    use super::*;
+
+    #[test]
+    fn policy_naming_kaneo_should_fail_when_feature_is_off() {
+        let policy = Policy::parse(
+            r#"{"rules":[{"spiffe_id":"spiffe://kauki.xyz/runner/a","target":"kaneo.test","source":"kaneo","scope":{},"max_ttl_secs":60}]}"#,
+        )
+        .unwrap();
+        let err = SourceRegistry::new().validate_policy(&policy).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown credential source 'kaneo'"),
+            "{err}"
+        );
+    }
 }

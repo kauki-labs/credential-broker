@@ -120,6 +120,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 client.clone(),
             )));
 
+            #[cfg(feature = "kaneo")]
+            reg.register(Arc::new(credential_broker::sources::KaneoLeaseSource::new(
+                &args.openbao_kv_mount,
+                &args.kaneo_kv_path,
+                &args.kaneo_api_base,
+                client.clone(),
+            )));
+
             (store, reg)
         }
         None => {
