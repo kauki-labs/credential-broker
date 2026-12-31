@@ -370,3 +370,22 @@ mod minted_lease_tests {
         assert!(!shown.contains("handle-xyz"), "{shown}");
     }
 }
+
+#[cfg(all(test, not(feature = "kaneo")))]
+mod kaneo_feature_off_tests {
+    use super::*;
+
+    #[test]
+    fn policy_naming_kaneo_should_fail_when_feature_is_off() {
+        let policy = Policy::parse(
+            r#"{"rules":[{"spiffe_id":"spiffe://kauki.xyz/runner/a","target":"kaneo.test","source":"kaneo","scope":{},"max_ttl_secs":60}]}"#,
+        )
+        .unwrap();
+        let err = SourceRegistry::new().validate_policy(&policy).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown credential source 'kaneo'"),
+            "{err}"
+        );
+    }
+}

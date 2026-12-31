@@ -34,6 +34,10 @@ known, so the probe cannot call Kaneo with it).
 - Narrowing only keeps or tightens: a pinned `project` or `issue` cannot change, an unpinned one
   may be set by the request, unknown keys are refused.
 
+The source sits behind the default-on `kaneo` Cargo feature of the broker crate; build with
+`--no-default-features` to leave it out, and a rule naming `kaneo` then fails at startup as an unknown
+source.
+
 **Set aside.** A Kaneo gateway holding one key and filtering calls: a new component and a second
 audit point, when the broker already leases, revokes and locks out. One long-lived key per lead: no
 expiry and no revoke on release.

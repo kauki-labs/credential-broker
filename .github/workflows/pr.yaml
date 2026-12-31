@@ -80,6 +80,10 @@ jobs:
             experimental-features = nix-command flakes
       - name: Run the broker Rust tests
         run: nix develop -c cargo test --workspace --locked
+      - name: Lint and test without the default features
+        run: |
+          nix develop -c cargo clippy -p credential-broker --all-targets --no-default-features --locked -- -D warnings
+          nix develop -c cargo test -p credential-broker --lib --no-default-features --locked
   release-version:
     name: Test the release version script
     runs-on: ubuntu-24.04

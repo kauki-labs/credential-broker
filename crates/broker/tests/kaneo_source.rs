@@ -1,3 +1,4 @@
+#![cfg(feature = "kaneo")]
 //! Kaneo credential source: service-user sign-in, api-key create/delete/list against a fake
 //! better-auth server, with OpenBao KV holding the service-user credentials.
 

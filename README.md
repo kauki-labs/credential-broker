@@ -39,7 +39,7 @@ policy rule: a request can never change or drop a pinned `project` or `issue`. I
 pin to Kaneo and the broker does not return it. One project, one issue and the no-Done rule are
 enforced by the sandy proxy route allow-list, which takes the pin from sandy's own run
 configuration. Without that rule the minted key carries the service user's full role. Kaneo floors
-key expiry at one day, so revoke is the real bound. See [the decision](docs/decisions/kaneo-source-service-user.md).
+key expiry at one day, so revoke is the real bound. The source is behind the default-on `kaneo` Cargo feature; build without it using `--no-default-features`, and a policy rule naming `kaneo` then fails at startup as an unknown source. See [the decision](docs/decisions/kaneo-source-service-user.md).
 
 ## Security Properties
 

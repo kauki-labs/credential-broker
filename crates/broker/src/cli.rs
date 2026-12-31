@@ -106,6 +106,7 @@ pub struct Args {
     pub openrouter_kv_field: String,
 
     /// Kaneo API base URL (overridable for testing)
+    #[cfg(feature = "kaneo")]
     #[arg(
         long,
         env = "KANEO_API_BASE",
@@ -114,6 +115,7 @@ pub struct Args {
     pub kaneo_api_base: String,
 
     /// KV path storing the Kaneo service user (fields `email` and `password`)
+    #[cfg(feature = "kaneo")]
     #[arg(long, env = "KANEO_KV_PATH", default_value = "kaneo/service-user")]
     pub kaneo_kv_path: String,
 
