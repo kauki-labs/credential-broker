@@ -446,7 +446,7 @@ impl CredentialSource for OpenBaoTransitGithub {
             };
 
             Ok(MintedLease {
-                token: token.clone(),
+                token: Some(zeroize::Zeroizing::new(token.clone())),
                 expires_at,
                 upstream_handle: Some(token),
                 revocable: true,

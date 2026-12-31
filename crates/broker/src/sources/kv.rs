@@ -123,7 +123,7 @@ impl CredentialSource for OpenBaoKvSource {
             };
 
             Ok(MintedLease {
-                token: secret_zeroized.to_string(),
+                token: Some(secret_zeroized),
                 expires_at,
                 upstream_handle: None,
                 revocable: false,

@@ -37,10 +37,11 @@ impl CredentialSource for OpenBaoKvPoolSource {
 
     fn validate_scope(&self, scope: &serde_json::Value) -> Result<(), PolicyError> {
         let pool = scope.get("pool").and_then(|p| p.as_str()).unwrap_or("");
-        if pool.trim().is_empty() {
-            return Err(PolicyError::Invalid(
-                "kv-pool requires non-empty 'pool'".into(),
-            ));
+        if !crate::policy::is_valid_pool_name(pool) {
+            return Err(PolicyError::Invalid(format!(
+                "kv-pool requires valid 'pool' matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ without '..', got '{}'",
+                pool
+            )));
         }
         Ok(())
     }
@@ -63,6 +64,12 @@ impl CredentialSource for OpenBaoKvPoolSource {
                 .get("pool")
                 .and_then(|p| p.as_str())
                 .ok_or_else(|| SourceError::Upstream("kv-pool requires 'pool'".into()))?;
+            if !crate::policy::is_valid_pool_name(pool) {
+                return Err(SourceError::Upstream(format!(
+                    "invalid pool name '{}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ without '..'",
+                    pool
+                )));
+            }
             let custom_field = scope.get("field").and_then(|f| f.as_str());
 
             let metadata_path = format!("pools/{}", pool);
@@ -74,9 +81,12 @@ impl CredentialSource for OpenBaoKvPoolSource {
                     SourceError::Upstream(format!("failed to list pool members: {}", e))
                 })?;
 
+            // Reject any member name returned from OpenBao metadata containing '/' or '..' (INV-2)
+            members.retain(|m| !m.contains('/') && !m.contains("..") && !m.trim().is_empty());
+
             if members.is_empty() {
                 return Err(SourceError::NotFound(format!(
-                    "pool '{}' is empty or not found",
+                    "pool '{}' is empty or has no valid members",
                     pool
                 )));
             }
@@ -129,7 +139,7 @@ impl CredentialSource for OpenBaoKvPoolSource {
                 .as_secs();
 
             Ok(MintedLease {
-                token: token.to_string(),
+                token: Some(zeroize::Zeroizing::new(token.to_string())),
                 expires_at: Some(now + ttl_secs),
                 upstream_handle: None,
                 revocable: false,

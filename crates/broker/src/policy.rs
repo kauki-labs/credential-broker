@@ -291,6 +291,24 @@ fn validate_upstream_url(url_str: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Validates pool name against `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$` and rejects `..`, `/`, `\`,
+/// whitespace, control chars, or empty (INV-2).
+pub fn is_valid_pool_name(s: &str) -> bool {
+    if !(1..=64).contains(&s.len()) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if s.contains("..") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
 fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
     let has_route =
         rule.upstream_url.is_some() || rule.delivery_mode.is_some() || rule.injection.is_some();
@@ -330,10 +348,11 @@ fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
             .get("pool")
             .and_then(|p| p.as_str())
             .unwrap_or("");
-        if pool.trim().is_empty() {
-            return Err(PolicyError::Invalid(
-                "kv-pool or round_robin requires non-empty scope.pool".into(),
-            ));
+        if !is_valid_pool_name(pool) {
+            return Err(PolicyError::Invalid(format!(
+                "kv-pool or round_robin requires valid scope.pool matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ without '..', got '{}'",
+                pool
+            )));
         }
     }
 
@@ -524,5 +543,41 @@ mod tests {
           ]
         }"#;
         assert!(matches!(Policy::parse(json), Err(PolicyError::Invalid(_))));
+    }
+
+    #[test]
+    fn policy_should_refuse_path_traversal_pool_names() {
+        let make_json = |pool: &str| {
+            format!(
+                r#"{{
+              "rules": [
+                {{
+                  "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+                  "target": "api.example.com",
+                  "source": "kv-pool",
+                  "scope": {{"pool": "{pool}"}},
+                  "max_ttl_secs": 3600,
+                  "upstream_url": "https://api.example.com",
+                  "delivery_mode": "round_robin",
+                  "injection": {{
+                    "header_name": "x-token"
+                  }}
+                }}
+              ]
+            }}"#
+            )
+        };
+        assert!(matches!(
+            Policy::parse(&make_json("../other")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_json("a/b")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_json("a..b")),
+            Err(PolicyError::Invalid(_))
+        ));
     }
 }

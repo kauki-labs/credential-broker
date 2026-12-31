@@ -35,7 +35,7 @@ use x509_parser::extensions::GeneralName;
 use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Verdict};
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
-    policy::{DeliveryMode, Policy},
+    policy::Policy,
     source::{LeaseRecord, LeaseStore, SourceRegistry, SupersedeClaim},
 };
 
@@ -534,10 +534,9 @@ async fn handle_post_lease(
         .await;
     }
 
-    let token_val = if rule.delivery_mode == Some(DeliveryMode::PassThrough) {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(minted.token)
+    let token_val = match minted.token {
+        Some(t) => serde_json::Value::String((*t).clone()),
+        None => serde_json::Value::Null,
     };
 
     let mut resp = json!({

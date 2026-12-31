@@ -273,7 +273,7 @@ impl CredentialSource for OpenBaoJwtSource {
             let handle = format!("{}:{}", jti, exp);
 
             Ok(MintedLease {
-                token,
+                token: Some(zeroize::Zeroizing::new(token)),
                 expires_at: Some(exp),
                 upstream_handle: Some(handle),
                 revocable: true,

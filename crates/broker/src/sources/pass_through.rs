@@ -45,7 +45,7 @@ impl CredentialSource for PassThroughSource {
                 .unwrap_or_default()
                 .as_secs();
             Ok(MintedLease {
-                token: String::new(),
+                token: None,
                 expires_at: Some(now + ttl_secs),
                 upstream_handle: None,
                 revocable: false,
