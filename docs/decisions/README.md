@@ -20,3 +20,4 @@ One record per active decision. A denied alternative is a footnote on the decisi
 | [one-app-two-key-slots](one-app-two-key-slots.md): one GitHub App with two key slots | accepted |
 | [installer-owned-apps](installer-owned-apps.md): each installer registers and owns their own App | accepted |
 | [license-agpl-commercial](license-agpl-commercial.md): AGPL-3.0 with a commercial license | accepted |
+| [kaneo-source-service-user](kaneo-source-service-user.md): Kaneo keys minted as a service user, revoke is the bound | accepted |
