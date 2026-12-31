@@ -37,10 +37,19 @@ impl CredentialSource for PassThroughSource {
     fn mint<'a>(
         &'a self,
         _scope: &'a serde_json::Value,
-        _ttl_secs: u64,
+        ttl_secs: u64,
     ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
         Box::pin(async move {
-            Err(SourceError::Upstream("RED: pass_through stub not implemented".into()))
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            Ok(MintedLease {
+                token: String::new(),
+                expires_at: Some(now + ttl_secs),
+                upstream_handle: None,
+                revocable: false,
+            })
         })
     }
 

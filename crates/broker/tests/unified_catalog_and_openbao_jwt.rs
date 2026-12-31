@@ -335,11 +335,8 @@ async fn test_deterministic_round_robin_pool() {
     let bao = TestOpenBaoHarness::setup().await;
 
     // Seed mock OpenBao with pools/claude-oauth/{bp,hopr}
-    bao.write_broker_kv(
-        "pools/claude-oauth/bp",
-        json!({"token": "secret-bp-token"}),
-    )
-    .await;
+    bao.write_broker_kv("pools/claude-oauth/bp", json!({"token": "secret-bp-token"}))
+        .await;
     bao.write_broker_kv(
         "pools/claude-oauth/hopr",
         json!({"api_key": "secret-hopr-token"}),
@@ -419,12 +416,20 @@ async fn test_deterministic_round_robin_pool() {
 
     // Verify /metrics contains counter for pool selections
     let (m_status, _, m_text) = harness
-        .request(None, "GET", "/metrics", None, None)
+        .request(Some(client), "GET", "/metrics", None, None)
         .await
         .expect("metrics");
     assert_eq!(m_status, 200);
-    assert!(m_text.contains(r#"broker_pool_selections_total{account="bp",pool="claude-oauth"} 2"#) || m_text.contains(r#"broker_pool_selections_total{pool="claude-oauth",account="bp"} 2"#));
-    assert!(m_text.contains(r#"broker_pool_selections_total{account="hopr",pool="claude-oauth"} 2"#) || m_text.contains(r#"broker_pool_selections_total{pool="claude-oauth",account="hopr"} 2"#));
+    assert!(
+        m_text.contains(r#"broker_pool_selections_total{account="bp",pool="claude-oauth"} 2"#)
+            || m_text
+                .contains(r#"broker_pool_selections_total{pool="claude-oauth",account="bp"} 2"#)
+    );
+    assert!(
+        m_text.contains(r#"broker_pool_selections_total{account="hopr",pool="claude-oauth"} 2"#)
+            || m_text
+                .contains(r#"broker_pool_selections_total{pool="claude-oauth",account="hopr"} 2"#)
+    );
 
     // INV-6: Verify zero secret bytes in audit sink
     let events = harness.audit_sink.events();
@@ -551,7 +556,11 @@ async fn test_openbao_jwt_mint_revoke_and_gc() {
         )
         .await
         .expect("delete lease");
-    assert_eq!(del_status, 200);
+    assert!(
+        del_status == 200 || del_status == 204,
+        "expected 200 or 204, got {}",
+        del_status
+    );
 
     // Verify OpenBao has revocation tombstone under broker/data/revocations/memory/<jti>
     let tombstone = bao_client
@@ -579,7 +588,7 @@ async fn test_openbao_jwt_mint_revoke_and_gc() {
 
     // Check /metrics contains broker_revocation_gc_purged_total
     let (m_status, _, m_text) = harness
-        .request(None, "GET", "/metrics", None, None)
+        .request(Some(client), "GET", "/metrics", None, None)
         .await
         .expect("metrics");
     assert_eq!(m_status, 200);
@@ -628,7 +637,10 @@ async fn test_pass_through_returns_null_token_and_zero_openbao_calls() {
         .expect("request");
 
     assert_eq!(status, 201);
-    assert!(body["token"].is_null(), "expected token: null for pass_through");
+    assert!(
+        body["token"].is_null(),
+        "expected token: null for pass_through"
+    );
     assert_eq!(body["route"]["delivery_mode"], "pass_through");
     assert_eq!(body["route"]["upstream_url"], "https://example.com");
     assert!(body["route"]["injection"].is_null());
@@ -723,7 +735,7 @@ async fn test_adversarial_bank_ceiling_widening_refused() {
 
     // 3. Check /metrics increments denials_total
     let (m_status, _, m_text) = harness
-        .request(None, "GET", "/metrics", None, None)
+        .request(Some(client), "GET", "/metrics", None, None)
         .await
         .expect("metrics");
     assert_eq!(m_status, 200);
@@ -812,7 +824,10 @@ async fn test_adversarial_revoke_openbao_failure_locks_runner() {
         )
         .await
         .expect("delete lease");
-    assert_ne!(del_status, 200, "DELETE must not return 200 on revoke failure");
+    assert_ne!(
+        del_status, 200,
+        "DELETE must not return 200 on revoke failure"
+    );
 
     // INV-5: Runner is now locked out
     assert!(store

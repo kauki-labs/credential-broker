@@ -12,6 +12,10 @@ pub struct OpenBaoKvPoolSource {
     name: String,
     mount: String,
     openbao: Arc<OpenBaoClient>,
+    counters: Arc<
+        std::sync::RwLock<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    >,
+    selections: Arc<std::sync::RwLock<std::collections::BTreeMap<(String, String), u64>>>,
 }
 
 impl OpenBaoKvPoolSource {
@@ -20,6 +24,8 @@ impl OpenBaoKvPoolSource {
             name: "kv-pool".to_string(),
             mount: mount.into(),
             openbao,
+            counters: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            selections: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
         }
     }
 }
@@ -49,17 +55,108 @@ impl CredentialSource for OpenBaoKvPoolSource {
 
     fn mint<'a>(
         &'a self,
-        _scope: &'a serde_json::Value,
-        _ttl_secs: u64,
+        scope: &'a serde_json::Value,
+        ttl_secs: u64,
     ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
         Box::pin(async move {
-            Err(SourceError::Upstream(
-                "RED: kv_pool stub not implemented".into(),
-            ))
+            let pool = scope
+                .get("pool")
+                .and_then(|p| p.as_str())
+                .ok_or_else(|| SourceError::Upstream("kv-pool requires 'pool'".into()))?;
+            let custom_field = scope.get("field").and_then(|f| f.as_str());
+
+            let metadata_path = format!("pools/{}", pool);
+            let mut members = self
+                .openbao
+                .kv_list_metadata(&self.mount, &metadata_path)
+                .await
+                .map_err(|e| {
+                    SourceError::Upstream(format!("failed to list pool members: {}", e))
+                })?;
+
+            if members.is_empty() {
+                return Err(SourceError::NotFound(format!(
+                    "pool '{}' is empty or not found",
+                    pool
+                )));
+            }
+            members.sort();
+
+            let counter = {
+                let mut guard = self.counters.write().unwrap();
+                guard
+                    .entry(pool.to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+                    .clone()
+            };
+
+            let idx = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % members.len();
+            let member = &members[idx];
+
+            let secret_path = format!("pools/{}/{}", pool, member);
+            let secret = self
+                .openbao
+                .kv_read(&self.mount, &secret_path)
+                .await
+                .map_err(|e| SourceError::Upstream(format!("failed to read pool secret: {}", e)))?
+                .ok_or_else(|| {
+                    SourceError::NotFound(format!("pool secret '{}' not found", secret_path))
+                })?;
+
+            let token = if let Some(field) = custom_field {
+                secret.get(field).and_then(|v| v.as_str())
+            } else {
+                secret
+                    .get("token")
+                    .or_else(|| secret.get("api_key"))
+                    .and_then(|v| v.as_str())
+            }
+            .ok_or_else(|| {
+                SourceError::Upstream("missing token or api_key in pool secret".into())
+            })?;
+
+            // Log ONLY selected pool & account name (NEVER secret bytes!)
+            tracing::info!(pool = %pool, account = %member, "selected pool account");
+
+            {
+                let mut sel = self.selections.write().unwrap();
+                *sel.entry((pool.to_string(), member.clone())).or_insert(0) += 1;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            Ok(MintedLease {
+                token: token.to_string(),
+                expires_at: Some(now + ttl_secs),
+                upstream_handle: None,
+                revocable: false,
+            })
         })
     }
 
     fn revoke<'a>(&'a self, _handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>> {
         Box::pin(async move { Ok(()) })
+    }
+
+    fn append_metrics(&self, output: &mut String) {
+        use std::fmt::Write;
+        let sel = self.selections.read().unwrap();
+        if !sel.is_empty() {
+            let _ = writeln!(
+                output,
+                "# HELP broker_pool_selections_total Total pool member selections"
+            );
+            let _ = writeln!(output, "# TYPE broker_pool_selections_total counter");
+            for ((pool, account), count) in sel.iter() {
+                let _ = writeln!(
+                    output,
+                    "broker_pool_selections_total{{account=\"{}\",pool=\"{}\"}} {}",
+                    account, pool, count
+                );
+            }
+        }
     }
 }

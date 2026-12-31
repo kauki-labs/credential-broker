@@ -28,7 +28,6 @@ pub struct InjectionSpec {
 pub struct RouteSpec {
     pub upstream_url: String,
     pub delivery_mode: DeliveryMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub injection: Option<InjectionSpec>,
 }
 
@@ -181,14 +180,27 @@ fn is_valid_header_name(s: &str) -> bool {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                    | b'_' | b'`' | b'|' | b'~'
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
             )
     })
 }
 
 fn contains_control_or_crlf(s: &str) -> bool {
-    s.bytes().any(|b| b.is_ascii_control() || b == b'\r' || b == b'\n' || b == 0)
+    s.bytes()
+        .any(|b| b.is_ascii_control() || b == b'\r' || b == b'\n' || b == 0)
 }
 
 fn validate_injection(inj: &InjectionSpec) -> Result<(), PolicyError> {
@@ -280,9 +292,8 @@ fn validate_upstream_url(url_str: &str) -> Result<(), PolicyError> {
 }
 
 fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
-    let has_route = rule.upstream_url.is_some()
-        || rule.delivery_mode.is_some()
-        || rule.injection.is_some();
+    let has_route =
+        rule.upstream_url.is_some() || rule.delivery_mode.is_some() || rule.injection.is_some();
     if has_route {
         let (url, mode) = match (&rule.upstream_url, &rule.delivery_mode) {
             (Some(u), Some(m)) => (u, m),
@@ -314,7 +325,11 @@ fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
     }
 
     if rule.source == "kv-pool" || rule.delivery_mode == Some(DeliveryMode::RoundRobin) {
-        let pool = rule.scope.get("pool").and_then(|p| p.as_str()).unwrap_or("");
+        let pool = rule
+            .scope
+            .get("pool")
+            .and_then(|p| p.as_str())
+            .unwrap_or("");
         if pool.trim().is_empty() {
             return Err(PolicyError::Invalid(
                 "kv-pool or round_robin requires non-empty scope.pool".into(),
@@ -430,10 +445,7 @@ mod tests {
         let route = rule.route().unwrap();
         assert_eq!(route.upstream_url, "https://api.anthropic.com");
         assert_eq!(route.delivery_mode, DeliveryMode::RoundRobin);
-        assert_eq!(
-            route.injection.as_ref().unwrap().header_name,
-            "x-api-key"
-        );
+        assert_eq!(route.injection.as_ref().unwrap().header_name, "x-api-key");
     }
 
     #[test]

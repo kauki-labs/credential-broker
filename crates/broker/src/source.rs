@@ -74,6 +74,9 @@ pub trait CredentialSource: Send + Sync {
 
     /// Revokes an active credential given the upstream handle saved at mint time.
     fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>>;
+
+    /// Appends Prometheus metrics exported by this source to the `/metrics` output buffer.
+    fn append_metrics(&self, _output: &mut String) {}
 }
 
 /// Registry of known credential sources.
@@ -95,6 +98,10 @@ impl SourceRegistry {
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn CredentialSource>> {
         self.sources.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn CredentialSource>> {
+        self.sources.values()
     }
 
     /// Validates that every rule in the policy references a registered source,
