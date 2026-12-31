@@ -9,7 +9,7 @@ use credential_broker::{
     policy::Policy,
     server::{serve_with_prefix, TlsMaterial},
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
-    sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
+    sources::{KaneoLeaseSource, OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
 };
 use tokio::net::TcpListener;
 
@@ -117,6 +117,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &args.openrouter_kv_path,
                 &args.openrouter_kv_field,
                 &args.openrouter_api_base,
+                client.clone(),
+            )));
+
+            reg.register(Arc::new(KaneoLeaseSource::new(
+                &args.openbao_kv_mount,
+                &args.kaneo_kv_path,
+                &args.kaneo_api_base,
                 client.clone(),
             )));
 

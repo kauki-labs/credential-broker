@@ -95,7 +95,6 @@ impl Ca {
     }
 }
 
-
 // ============================================================================
 // OpenBao Dev Server Harness
 // ============================================================================
@@ -179,7 +178,6 @@ impl OpenBaoTestHarness {
         assert!(res.status().is_success(), "failed to write kv");
     }
 }
-
 
 // ============================================================================
 // Broker Test Harness
@@ -275,7 +273,6 @@ impl BrokerHarness {
         Ok((status_code, json_val))
     }
 }
-
 
 // ============================================================================
 // Fake Kaneo Server (better-auth: sign-in, bearer session, api-key plugin)
@@ -426,7 +423,10 @@ async fn handle_fake_kaneo(
         st.next += 1;
         let token = format!("sess-token-{}", st.next);
         st.sessions.insert(token.clone());
-        let mut resp = kaneo_reply(StatusCode::OK, json!({"redirect": false, "user": {"id": "u1"}}));
+        let mut resp = kaneo_reply(
+            StatusCode::OK,
+            json!({"redirect": false, "user": {"id": "u1"}}),
+        );
         resp.headers_mut()
             .insert("set-auth-token", token.parse().unwrap());
         return Ok(resp);
@@ -446,7 +446,10 @@ async fn handle_fake_kaneo(
     if method == Method::POST && path == "/api/auth/sign-out" {
         state.lock().unwrap().sign_out_count += 1;
         if flags.broken_sign_out.load(Ordering::SeqCst) {
-            return Ok(kaneo_reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"message": "boom"})));
+            return Ok(kaneo_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "boom"}),
+            ));
         }
         state.lock().unwrap().sessions.remove(&session);
         return Ok(kaneo_reply(StatusCode::OK, json!({"success": true})));
@@ -505,11 +508,18 @@ async fn handle_fake_kaneo(
 
     if method == Method::GET && path == "/api/auth/api-key/list" {
         let st = state.lock().unwrap();
-        let list: Vec<_> = st.keys.keys().map(|id| json!({"id": id, "enabled": true})).collect();
+        let list: Vec<_> = st
+            .keys
+            .keys()
+            .map(|id| json!({"id": id, "enabled": true}))
+            .collect();
         return Ok(kaneo_reply(StatusCode::OK, json!(list)));
     }
 
-    Ok(kaneo_reply(StatusCode::NOT_FOUND, json!({"message": "Not Found"})))
+    Ok(kaneo_reply(
+        StatusCode::NOT_FOUND,
+        json!({"message": "Not Found"}),
+    ))
 }
 
 // ============================================================================
@@ -519,7 +529,8 @@ async fn handle_fake_kaneo(
 const RUNNER: &str = "spiffe://kauki.xyz/runner/lead";
 
 struct Rig {
-    bao: OpenBaoTestHarness,
+    /// Held so the dev server outlives the test.
+    _bao: OpenBaoTestHarness,
     fake: FakeKaneoServer,
     source: Arc<KaneoLeaseSource>,
     bao_client: Arc<OpenBaoClient>,
@@ -548,7 +559,7 @@ impl Rig {
             bao_client.clone(),
         ));
         Self {
-            bao,
+            _bao: bao,
             fake,
             source,
             bao_client,
@@ -589,7 +600,15 @@ impl Rig {
         let store_for_server = lease_store.clone();
         let audit_arc = Arc::new(audit_sink.clone());
         tokio::spawn(async move {
-            let _ = serve(listener, &tls, policy, registry, store_for_server, audit_arc).await;
+            let _ = serve(
+                listener,
+                &tls,
+                policy,
+                registry,
+                store_for_server,
+                audit_arc,
+            )
+            .await;
         });
         let broker = BrokerHarness {
             addr,
@@ -638,7 +657,10 @@ fn registry_error(rig: &Rig, scope: &str) -> String {
         r#"{{"rules":[{{"spiffe_id":"{RUNNER}","target":"kaneo.test","source":"kaneo","scope":{scope},"max_ttl_secs":600}}]}}"#
     ))
     .unwrap();
-    rig.registry().validate_policy(&policy).unwrap_err().to_string()
+    rig.registry()
+        .validate_policy(&policy)
+        .unwrap_err()
+        .to_string()
 }
 
 // ============================================================================
@@ -688,12 +710,22 @@ async fn test_kaneo_create_sends_day_floor_expiry_and_no_permissions() {
     let (status, resp) = mint(&broker, &cert, &key, json!({})).await;
     assert_eq!(status, 201, "{:?}", resp);
 
-    let body = rig.fake.state.lock().unwrap().last_create_body.clone().unwrap();
+    let body = rig
+        .fake
+        .state
+        .lock()
+        .unwrap()
+        .last_create_body
+        .clone()
+        .unwrap();
     assert!(
         body["expiresIn"].as_u64().unwrap() >= 86400,
         "Kaneo floors key expiry at one day: {body}"
     );
-    assert!(body.get("permissions").is_none(), "permissions is server-only: {body}");
+    assert!(
+        body.get("permissions").is_none(),
+        "permissions is server-only: {body}"
+    );
     assert!(body["name"].as_str().is_some());
     // The session is closed after mint (best effort).
     assert!(rig.fake.state.lock().unwrap().sign_out_count >= 1);
@@ -724,7 +756,10 @@ async fn test_kaneo_wrong_password_error_leaks_nothing() {
         .unwrap_err();
     assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
     let text = err.to_string();
-    assert!(!text.contains("wrong-password-hunter2"), "password leaked: {text}");
+    assert!(
+        !text.contains("wrong-password-hunter2"),
+        "password leaked: {text}"
+    );
     assert!(!text.contains("sess-token"), "session token leaked: {text}");
 
     let (broker, cert, key) = rig.broker(r#"{}"#, 600).await;
@@ -750,10 +785,16 @@ async fn test_kaneo_upstream_error_echoing_password_and_session_is_sanitized() {
     let (status, resp) = mint(&broker, &cert, &key, json!({})).await;
     assert_eq!(status, 502);
     let body = resp.to_string();
-    assert!(!body.contains(SERVICE_PASSWORD) && !body.contains("sess-token"), "{body}");
+    assert!(
+        !body.contains(SERVICE_PASSWORD) && !body.contains("sess-token"),
+        "{body}"
+    );
     for ev in broker.audit_sink.events() {
         let s = serde_json::to_string(&ev).unwrap();
-        assert!(!s.contains(SERVICE_PASSWORD) && !s.contains("sess-token"), "{s}");
+        assert!(
+            !s.contains(SERVICE_PASSWORD) && !s.contains("sess-token"),
+            "{s}"
+        );
     }
 }
 
@@ -765,7 +806,13 @@ async fn test_kaneo_audit_lines_hold_no_secret() {
     assert_eq!(status, 201);
     let lease_id = resp["lease_id"].as_str().unwrap().to_string();
     let (status, _) = broker
-        .request(Some((&cert, &key)), "DELETE", &format!("/v1/leases/{lease_id}"), None, None)
+        .request(
+            Some((&cert, &key)),
+            "DELETE",
+            &format!("/v1/leases/{lease_id}"),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(status, 204);
@@ -796,7 +843,9 @@ async fn test_kaneo_startup_rejects_bad_scopes() {
 #[tokio::test]
 async fn test_kaneo_scope_narrowing_through_broker() {
     let rig = Rig::new().await;
-    let (broker, cert, key) = rig.broker(r#"{"project":"proj-1","issue":"issue-7"}"#, 600).await;
+    let (broker, cert, key) = rig
+        .broker(r#"{"project":"proj-1","issue":"issue-7"}"#, 600)
+        .await;
 
     // Changing a pinned issue widens.
     let (status, resp) = mint(&broker, &cert, &key, json!({"issue": "issue-8"})).await;
@@ -815,7 +864,16 @@ async fn test_kaneo_scope_narrowing_through_broker() {
     )
     .await;
     assert_eq!(status, 201, "{:?}", resp);
-    assert_eq!(rig.fake.state.lock().unwrap().last_create_body.clone().unwrap()["name"], "lead-run-1");
+    assert_eq!(
+        rig.fake
+            .state
+            .lock()
+            .unwrap()
+            .last_create_body
+            .clone()
+            .unwrap()["name"],
+        "lead-run-1"
+    );
 
     // A rule that pins only the project lets the request pin the issue.
     let rig2 = Rig::new().await;
@@ -843,7 +901,13 @@ async fn test_kaneo_revoke_probe_sees_key_still_present_fails_and_locks_runner()
 
     rig.fake.flags.keep_on_delete.store(true, Ordering::SeqCst);
     let (status, resp) = broker
-        .request(Some((&cert, &key)), "DELETE", &format!("/v1/leases/{lease_id}"), None, None)
+        .request(
+            Some((&cert, &key)),
+            "DELETE",
+            &format!("/v1/leases/{lease_id}"),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(status, 502, "{:?}", resp);
@@ -866,7 +930,8 @@ async fn test_kaneo_revoke_probe_error_text() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("revoke probe failed: key still present"),
+        err.to_string()
+            .contains("revoke probe failed: key still present"),
         "{err}"
     );
 }
