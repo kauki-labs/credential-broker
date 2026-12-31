@@ -819,4 +819,262 @@ impl OpenBaoClient {
 
         Ok(())
     }
+
+    /// Fetches the latest version of a transit key.
+    pub async fn transit_get_key_latest_version(
+        &self,
+        mount: &str,
+        key: &str,
+    ) -> Result<u64, OpenBaoClientError> {
+        let mount = mount.trim_matches('/');
+        let key = key.trim_matches('/');
+        let url = format!("{}/v1/{}/keys/{}", self.base_url, mount, key);
+
+        let token = self.get_token().await?;
+        let resp = self
+            .client
+            .get(&url)
+            .header("X-Vault-Token", token.as_str())
+            .send()
+            .await
+            .map_err(|e| OpenBaoClientError::Http(e.to_string()))?;
+
+        let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
+            && !matches!(self.auth, TokenState::Static(_))
+        {
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
+            self.client
+                .get(&url)
+                .header("X-Vault-Token", new_token.as_str())
+                .send()
+                .await
+                .map_err(|e| OpenBaoClientError::Http(e.to_string()))?
+        } else {
+            resp
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(OpenBaoClientError::Api {
+                status: status.as_u16(),
+                message: err_text,
+            });
+        }
+
+        let resp_json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OpenBaoClientError::Serialization(e.to_string()))?;
+
+        resp_json
+            .get("data")
+            .and_then(|d| d.get("latest_version"))
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                OpenBaoClientError::Transit(
+                    "missing data.latest_version in transit key read response".into(),
+                )
+            })
+    }
+
+    /// Call OpenBao Transit engine to sign input bytes using Ed25519 (EdDSA).
+    /// Returns the raw 64 decoded signature bytes.
+    pub async fn transit_sign_eddsa(
+        &self,
+        mount: &str,
+        key: &str,
+        input: &[u8],
+        key_version: u64,
+    ) -> Result<Vec<u8>, OpenBaoClientError> {
+        let mount = mount.trim_matches('/');
+        let key = key.trim_matches('/');
+        let url = format!("{}/v1/{}/sign/{}", self.base_url, mount, key);
+
+        let body = json!({
+            "input": STANDARD.encode(input),
+            "key_version": key_version,
+            "prehashed": false,
+        });
+
+        let token = self.get_token().await?;
+        let resp = self
+            .client
+            .post(&url)
+            .header("X-Vault-Token", token.as_str())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| OpenBaoClientError::Http(e.to_string()))?;
+
+        let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
+            && !matches!(self.auth, TokenState::Static(_))
+        {
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
+            self.client
+                .post(&url)
+                .header("X-Vault-Token", new_token.as_str())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| OpenBaoClientError::Http(e.to_string()))?
+        } else {
+            resp
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(OpenBaoClientError::Api {
+                status: status.as_u16(),
+                message: err_text,
+            });
+        }
+
+        let resp_json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OpenBaoClientError::Serialization(e.to_string()))?;
+
+        let vault_sig = resp_json
+            .get("data")
+            .and_then(|d| d.get("signature"))
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| {
+                OpenBaoClientError::Transit(
+                    "missing data.signature in transit sign response".into(),
+                )
+            })?;
+
+        // Format is "vault:v<N>:<std-b64>"
+        let raw_b64 = match vault_sig.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+            ["vault", _ver, sig_b64] => *sig_b64,
+            _ => {
+                return Err(OpenBaoClientError::Transit(format!(
+                    "unexpected vault signature format: {}",
+                    vault_sig
+                )))
+            }
+        };
+
+        let raw_sig = STANDARD.decode(raw_b64).map_err(|e| {
+            OpenBaoClientError::Transit(format!("failed to decode signature: {}", e))
+        })?;
+
+        Ok(raw_sig)
+    }
+
+    /// Lists metadata keys under `v1/{mount}/metadata/{path}`.
+    pub async fn kv_list_metadata(
+        &self,
+        mount: &str,
+        path: &str,
+    ) -> Result<Vec<String>, OpenBaoClientError> {
+        let mount = mount.trim_matches('/');
+        let path = path.trim_matches('/');
+        let url = format!("{}/v1/{}/metadata/{}?list=true", self.base_url, mount, path);
+
+        let token = self.get_token().await?;
+        let resp = self
+            .client
+            .get(&url)
+            .header("X-Vault-Token", token.as_str())
+            .send()
+            .await
+            .map_err(|e| OpenBaoClientError::Http(e.to_string()))?;
+
+        let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
+            && !matches!(self.auth, TokenState::Static(_))
+        {
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
+            self.client
+                .get(&url)
+                .header("X-Vault-Token", new_token.as_str())
+                .send()
+                .await
+                .map_err(|e| OpenBaoClientError::Http(e.to_string()))?
+        } else {
+            resp
+        };
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(OpenBaoClientError::Api {
+                status: status.as_u16(),
+                message: err_text,
+            });
+        }
+
+        let resp_json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OpenBaoClientError::Serialization(e.to_string()))?;
+
+        let keys = resp_json
+            .get("data")
+            .and_then(|d| d.get("keys"))
+            .and_then(|k| k.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(keys)
+    }
+
+    /// Deletes metadata (and all versions) at `v1/{mount}/metadata/{path}`.
+    pub async fn kv_delete_metadata(
+        &self,
+        mount: &str,
+        path: &str,
+    ) -> Result<(), OpenBaoClientError> {
+        let mount = mount.trim_matches('/');
+        let path = path.trim_matches('/');
+        let url = format!("{}/v1/{}/metadata/{}", self.base_url, mount, path);
+
+        let token = self.get_token().await?;
+        let resp = self
+            .client
+            .delete(&url)
+            .header("X-Vault-Token", token.as_str())
+            .send()
+            .await
+            .map_err(|e| OpenBaoClientError::Http(e.to_string()))?;
+
+        let resp = if resp.status() == reqwest::StatusCode::FORBIDDEN
+            && !matches!(self.auth, TokenState::Static(_))
+        {
+            let new_token = self.refresh_token_after_403(token.as_str()).await?;
+            self.client
+                .delete(&url)
+                .header("X-Vault-Token", new_token.as_str())
+                .send()
+                .await
+                .map_err(|e| OpenBaoClientError::Http(e.to_string()))?
+        } else {
+            resp
+        };
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(OpenBaoClientError::Api {
+                status: status.as_u16(),
+                message: err_text,
+            });
+        }
+
+        Ok(())
+    }
 }
