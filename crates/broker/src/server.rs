@@ -494,6 +494,7 @@ async fn handle_post_lease(
         profile: profile.clone(),
         run_id: run_id.clone(),
         superseding: false,
+        superseding_since: None,
     };
 
     if let Err(e) = state.store.put(record).await {

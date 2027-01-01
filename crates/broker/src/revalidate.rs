@@ -134,6 +134,7 @@ mod check_order {
             profile: profile.map(str::to_owned),
             run_id: None,
             superseding: false,
+            superseding_since: None,
         }
     }
 

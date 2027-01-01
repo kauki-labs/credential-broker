@@ -34,6 +34,7 @@ fn record(lease_id: &str) -> LeaseRecord {
         profile: Some("dev".into()),
         run_id: None,
         superseding: false,
+        superseding_since: None,
     }
 }
 

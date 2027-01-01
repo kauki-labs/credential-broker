@@ -147,6 +147,10 @@ pub struct LeaseRecord {
     /// Set while a supersede holds this lease: the one claimed supersede mints and releases it.
     #[serde(default)]
     pub superseding: bool,
+    /// Unix seconds when the current supersede claim was taken. `None` on a claim written
+    /// before this field existed.
+    #[serde(default)]
+    pub superseding_since: Option<u64>,
 }
 
 impl std::fmt::Debug for LeaseRecord {
@@ -166,6 +170,7 @@ impl std::fmt::Debug for LeaseRecord {
             .field("profile", &self.profile)
             .field("run_id", &self.run_id)
             .field("superseding", &self.superseding)
+            .field("superseding_since", &self.superseding_since)
             .finish()
     }
 }
