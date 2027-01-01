@@ -255,7 +255,7 @@ impl CredentialSource for OpenRouterLeaseSource {
                 });
 
             Ok(MintedLease {
-                token: key_str,
+                token: Some(zeroize::Zeroizing::new(key_str)),
                 expires_at: Some(expires_at),
                 upstream_handle: Some(hash_str),
                 revocable: true,

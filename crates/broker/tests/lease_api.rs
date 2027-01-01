@@ -157,7 +157,10 @@ impl CredentialSource for MockSource {
             let count = self.mint_count.fetch_add(1, Ordering::SeqCst);
             let handle = format!("handle-{}-{}", self.source_name, count);
             Ok(MintedLease {
-                token: format!("ghs_secret_mock_token_{}", count),
+                token: Some(zeroize::Zeroizing::new(format!(
+                    "ghs_secret_mock_token_{}",
+                    count
+                ))),
                 expires_at: Some(1_700_000_000 + ttl_secs),
                 upstream_handle: Some(handle),
                 revocable: self.revocable,
@@ -462,7 +465,9 @@ async fn test_positive_pluggable_source_extensibility_without_modifying_server()
             Box::pin(async move {
                 self.called.store(true, Ordering::SeqCst);
                 Ok(MintedLease {
-                    token: "custom-credential-1234".to_string(),
+                    token: Some(zeroize::Zeroizing::new(
+                        "custom-credential-1234".to_string(),
+                    )),
                     expires_at: Some(2_000_000_000),
                     upstream_handle: Some("custom-handle-1".to_string()),
                     revocable: true,

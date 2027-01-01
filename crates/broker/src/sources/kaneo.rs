@@ -406,7 +406,7 @@ impl CredentialSource for KaneoLeaseSource {
             let (id, key) = created?;
 
             Ok(MintedLease {
-                token: key,
+                token: Some(Zeroizing::new(key)),
                 expires_at: Some(expires_at),
                 upstream_handle: Some(id),
                 revocable: true,

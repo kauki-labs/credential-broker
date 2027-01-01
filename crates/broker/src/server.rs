@@ -448,8 +448,18 @@ async fn handle_post_lease(
         }
     }
 
+    let lease_id = generate_lease_id();
+    let mut mint_scope = effective_scope.clone();
+    if let Some(obj) = mint_scope.as_object_mut() {
+        obj.insert("_spiffe_id".to_string(), json!(spiffe_id));
+        obj.insert("_lease_id".to_string(), json!(lease_id));
+        if let Some(r) = &run_id {
+            obj.insert("_run_id".to_string(), json!(r));
+        }
+    }
+
     // 6. Mint lease
-    let minted = match source.mint(&effective_scope, effective_ttl).await {
+    let minted = match source.mint(&mint_scope, effective_ttl).await {
         Ok(minted) => minted,
         Err(err) => {
             abort_claim(state, superseded.as_ref()).await;
@@ -470,8 +480,6 @@ async fn handle_post_lease(
             return reply(StatusCode::BAD_GATEWAY, json!({"error": "mint-failed"}));
         }
     };
-
-    let lease_id = generate_lease_id();
 
     // 7. Store lease record
     let record = LeaseRecord {
@@ -544,15 +552,25 @@ async fn handle_post_lease(
         .await;
     }
 
-    reply(
-        StatusCode::CREATED,
-        json!({
-            "lease_id": lease_id,
-            "token": minted.token,
-            "expires_at": minted.expires_at,
-            "revocable": minted.revocable,
-        }),
-    )
+    let token_val = match minted.token {
+        Some(t) => serde_json::Value::String((*t).clone()),
+        None => serde_json::Value::Null,
+    };
+
+    let mut resp = json!({
+        "lease_id": lease_id,
+        "token": token_val,
+        "expires_at": minted.expires_at,
+        "revocable": minted.revocable,
+    });
+
+    if let Some(route) = rule.route() {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("route".to_string(), serde_json::to_value(&route).unwrap());
+        }
+    }
+
+    reply(StatusCode::CREATED, resp)
 }
 
 /// Counts, audits and answers a refused supersede.
@@ -735,7 +753,7 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
     let (reloads_ok, reloads_failed) = state.policy.reload_counts();
     let (tls_ok, tls_failed) = state.tls.reload_counts();
 
-    let body = format!(
+    let mut body = format!(
         "# HELP credbroker_leases_minted_total Total leases minted\n\
          # TYPE credbroker_leases_minted_total counter\n\
          credbroker_leases_minted_total {}\n\
@@ -758,6 +776,10 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
          credbroker_tls_reloads_total{{result=\"failure\"}} {}\n",
         minted, revoked, denials, lockouts, reloads_ok, reloads_failed, tls_ok, tls_failed
     );
+
+    for source in state.sources.iter() {
+        source.append_metrics(&mut body);
+    }
 
     Response::builder()
         .status(StatusCode::OK)

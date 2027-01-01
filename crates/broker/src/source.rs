@@ -18,9 +18,11 @@ use crate::policy::{Denied, Policy, PolicyError};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A credential minted by a source.
+///
+/// `Debug` redacts `token` and `upstream_handle` (INV-2, INV-6).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintedLease {
-    pub token: String,
+    pub token: Option<zeroize::Zeroizing<String>>,
     pub expires_at: Option<u64>,
     pub upstream_handle: Option<String>,
     pub revocable: bool,
@@ -29,7 +31,7 @@ pub struct MintedLease {
 impl std::fmt::Debug for MintedLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MintedLease")
-            .field("token", &"<redacted>")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("expires_at", &self.expires_at)
             .field(
                 "upstream_handle",
@@ -74,6 +76,9 @@ pub trait CredentialSource: Send + Sync {
 
     /// Revokes an active credential given the upstream handle saved at mint time.
     fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>>;
+
+    /// Appends Prometheus metrics exported by this source to the `/metrics` output buffer.
+    fn append_metrics(&self, _output: &mut String) {}
 }
 
 /// Registry of known credential sources.
@@ -95,6 +100,10 @@ impl SourceRegistry {
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn CredentialSource>> {
         self.sources.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn CredentialSource>> {
+        self.sources.values()
     }
 
     /// Validates that every rule in the policy references a registered source,
@@ -354,20 +363,21 @@ pub fn validate_repo_write_narrowing(
 }
 
 #[cfg(test)]
-mod minted_lease_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn minted_lease_debug_should_redact_token_and_handle() {
+    fn minted_lease_debug_should_redact_token_and_upstream_handle() {
         let lease = MintedLease {
-            token: "secret".into(),
-            expires_at: Some(1),
-            upstream_handle: Some("handle-xyz".into()),
+            token: Some(zeroize::Zeroizing::new("secret_token_12345".to_string())),
+            expires_at: Some(123456),
+            upstream_handle: Some("secret_handle_67890".to_string()),
             revocable: true,
         };
-        let shown = format!("{:?}", lease);
-        assert!(!shown.contains("secret"), "{shown}");
-        assert!(!shown.contains("handle-xyz"), "{shown}");
+        let debug_str = format!("{:?}", lease);
+        assert!(!debug_str.contains("secret_token_12345"));
+        assert!(!debug_str.contains("secret_handle_67890"));
+        assert!(debug_str.contains("<redacted>"));
     }
 }
 

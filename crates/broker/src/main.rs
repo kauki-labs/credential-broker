@@ -10,7 +10,10 @@ use credential_broker::{
     reload::{spawn_reloader, spawn_tls_reloader, AcceptorHandle, PolicyHandle, TlsPaths},
     server::{serve_until, ServeLimits, TlsMaterial},
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
-    sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
+    sources::{
+        OpenBaoJwtSource, OpenBaoKvPoolSource, OpenBaoKvSource, OpenBaoTransitGithub,
+        OpenRouterLeaseSource, PassThroughSource,
+    },
 };
 use tokio::net::TcpListener;
 
@@ -133,11 +136,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 client.clone(),
             )));
 
+            reg.register(Arc::new(PassThroughSource::new()));
+            reg.register(Arc::new(OpenBaoKvPoolSource::new(
+                &args.openbao_kv_mount,
+                client.clone(),
+            )));
+
+            let transit_mount = std::env::var("OPENBAO_TRANSIT_MOUNT")
+                .or_else(|_| std::env::var("BAO_TRANSIT_MOUNT"))
+                .unwrap_or_else(|_| args.openbao_transit_mount.clone());
+            let jwt_source = Arc::new(OpenBaoJwtSource::new(
+                &transit_mount,
+                &args.memory_token_key,
+                &args.openbao_kv_mount,
+                &args.memory_revocations_prefix,
+                client.clone(),
+            ));
+            reg.register(jwt_source.clone());
+
+            let gc_jwt = jwt_source.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if let Err(e) = gc_jwt.purge_expired_revocations(now).await {
+                        tracing::warn!(%e, "background memory revocation GC failed");
+                    }
+                }
+            });
+
             (store, reg)
         }
         None => {
             let store = Arc::new(InMemoryLeaseStore::new());
-            let reg = SourceRegistry::new();
+            let mut reg = SourceRegistry::new();
+            reg.register(Arc::new(PassThroughSource::new()));
             (store, reg)
         }
     };

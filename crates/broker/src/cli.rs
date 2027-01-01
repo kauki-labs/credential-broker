@@ -62,8 +62,20 @@ pub struct Args {
     pub openbao_resolve_host: Option<String>,
 
     /// Mount path for OpenBao Transit engine
-    #[arg(long, env = "BAO_TRANSIT_MOUNT", default_value = "transit")]
+    #[arg(long, env = "OPENBAO_TRANSIT_MOUNT", default_value = "transit")]
     pub openbao_transit_mount: String,
+
+    /// Transit key name for memory tokens
+    #[arg(long, env = "MEMORY_TOKEN_KEY", default_value = "memory-token")]
+    pub memory_token_key: String,
+
+    /// KV prefix for memory revocations
+    #[arg(
+        long,
+        env = "MEMORY_REVOCATIONS_PREFIX",
+        default_value = "revocations/memory"
+    )]
+    pub memory_revocations_prefix: String,
 
     /// Mount path for OpenBao KV v2 engine
     #[arg(long, env = "BAO_KV_MOUNT", default_value = "secret")]

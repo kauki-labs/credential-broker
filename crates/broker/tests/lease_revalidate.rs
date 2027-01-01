@@ -188,7 +188,9 @@ impl CredentialSource for FakeUpstream {
                 v => v,
             };
             Ok(MintedLease {
-                token: format!("ghs_secret_fake_token_{n}"),
+                token: Some(zeroize::Zeroizing::new(format!(
+                    "ghs_secret_fake_token_{n}"
+                ))),
                 expires_at: Some((now_secs() as i64 + lifetime) as u64),
                 upstream_handle: Some(format!("handle-{n}")),
                 revocable: true,
