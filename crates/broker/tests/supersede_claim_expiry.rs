@@ -110,7 +110,11 @@ async fn unstamped_claim_is_stamped_then_expires(store: &dyn LeaseStore) {
     );
     let stamped = store.get("d").await.unwrap().unwrap();
     assert!(
-        now().abs_diff(stamped.superseding_since.expect("observed claim is stamped")) <= 2,
+        now().abs_diff(
+            stamped
+                .superseding_since
+                .expect("observed claim is stamped")
+        ) <= 2,
         "stamp-on-observe"
     );
     // A stuck legacy claim clears once that stamp is a TTL old.
@@ -250,7 +254,10 @@ fn claim_should_block_for_exactly_the_ttl() {
     assert_eq!(TTL, 120);
     assert!(claimed(TTL - 1).supersede_claim_held(t));
     assert!(!claimed(TTL).supersede_claim_held(t));
-    assert!(!record("j").supersede_claim_held(t), "no claim, nothing held");
+    assert!(
+        !record("j").supersede_claim_held(t),
+        "no claim, nothing held"
+    );
 }
 
 /// Fifty replicas race for one abandoned claim on the real KV store: exactly one takes it.
@@ -264,7 +271,9 @@ async fn kv_takeover_of_an_expired_claim_has_one_winner() {
     let mut tasks = Vec::new();
     for _ in 0..50 {
         let store = OpenBaoKvLeaseStore::new(Arc::clone(&client), "secret");
-        tasks.push(tokio::spawn(async move { store.claim_supersede("k").await }));
+        tasks.push(tokio::spawn(
+            async move { store.claim_supersede("k").await },
+        ));
     }
     let mut claimed = 0;
     for task in tasks {
