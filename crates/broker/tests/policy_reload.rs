@@ -8,7 +8,10 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
     time::Duration,
 };
 
@@ -120,6 +123,8 @@ impl Ca {
 #[derive(Clone)]
 struct FakeSource {
     delay: Duration,
+    /// Set when a mint starts, i.e. after the policy check passed.
+    entered: Arc<AtomicBool>,
 }
 
 impl CredentialSource for FakeSource {
@@ -146,6 +151,7 @@ impl CredentialSource for FakeSource {
     ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
         let delay = self.delay;
         Box::pin(async move {
+            self.entered.store(true, Ordering::SeqCst);
             tokio::time::sleep(delay).await;
             Ok(MintedLease {
                 token: "ghs_fake".into(),
@@ -173,6 +179,7 @@ struct Broker {
     runners: Ca,
     handle: PolicyHandle,
     reloader: tokio::task::JoinHandle<()>,
+    entered: Arc<AtomicBool>,
 }
 
 impl Broker {
@@ -187,7 +194,11 @@ impl Broker {
             client_ca_pem: runners.cert.pem(),
         };
         let mut registry = SourceRegistry::new();
-        registry.register(Arc::new(FakeSource { delay: mint_delay }));
+        let entered = Arc::new(AtomicBool::new(false));
+        registry.register(Arc::new(FakeSource {
+            delay: mint_delay,
+            entered: Arc::clone(&entered),
+        }));
         let policy = Policy::parse(&fs::read_to_string(path).expect("read")).expect("policy");
         registry.validate_policy(&policy).expect("validate");
         let handle = PolicyHandle::new(policy);
@@ -215,6 +226,7 @@ impl Broker {
             runners,
             handle,
             reloader,
+            entered,
         }
     }
 
@@ -284,6 +296,27 @@ impl Broker {
             .0
     }
 
+    /// Mints as `spiffe` and returns the lease id.
+    async fn mint_lease(&self, spiffe: &str) -> String {
+        let client = self.runner(spiffe);
+        let body = json!({"target": "api.github.com", "profile": "dev", "run_id": "r1"});
+        let (status, text) = self
+            .raw(&client, "POST", "/v1/leases", Some(&body))
+            .await
+            .expect("mint request");
+        assert_eq!(status, 201, "{text}");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        v["lease_id"].as_str().expect("lease_id").to_string()
+    }
+
+    async fn revalidate_status(&self, spiffe: &str, lease_id: &str) -> u16 {
+        let client = self.runner(spiffe);
+        self.raw(&client, "GET", &format!("/v1/leases/{lease_id}"), None)
+            .await
+            .expect("revalidate request")
+            .0
+    }
+
     async fn metric(&self, name: &str) -> u64 {
         let client = self.runner(RUNNER_B);
         let (status, body) = self
@@ -318,8 +351,11 @@ impl Drop for Broker {
     }
 }
 
+/// Atomic replace, so a poll never reads a half-written file.
 fn write(path: &Path, content: &str) {
-    fs::write(path, content).expect("write policy");
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content).expect("write policy");
+    fs::rename(&tmp, path).expect("replace policy");
 }
 
 // ----------------------------------------------------------------------------
@@ -451,7 +487,9 @@ async fn request_in_flight_should_finish_on_the_policy_it_started_with() {
         let broker = Arc::clone(&broker);
         tokio::spawn(async move { broker.mint_status(PILOT).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    while !broker.entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     write(&path, &without_pilot());
     sighup();
     broker.wait_metric(OK_METRIC, 1).await;
@@ -482,4 +520,157 @@ async fn metrics_should_start_at_zero_reloads() {
     assert_eq!(broker.metric(OK_METRIC).await, 0);
     assert_eq!(broker.metric(FAIL_METRIC).await, 0);
     assert_eq!(broker.handle.load().rules().len(), 2);
+}
+
+// ----------------------------------------------------------------------------
+// More failure paths, revalidation, logs
+// ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sighup_should_refuse_duplicates_and_a_missing_file_then_recover() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("policy.json");
+    write(&path, &with_pilot());
+    let broker = Broker::start(&path, None, Duration::ZERO).await;
+
+    write(
+        &path,
+        &policy_json(&[rule(PILOT, "fake"), rule(PILOT, "fake")]),
+    );
+    sighup();
+    broker.wait_metric(FAIL_METRIC, 1).await;
+    fs::remove_file(&path).expect("remove");
+    sighup();
+    broker.wait_metric(FAIL_METRIC, 2).await;
+    assert_eq!(broker.mint_status(PILOT).await, 201, "old policy lost");
+
+    write(&path, &without_pilot());
+    sighup();
+    broker.wait_metric(OK_METRIC, 1).await;
+    assert_eq!(
+        broker.mint_status(PILOT).await,
+        403,
+        "reload stuck after a bad file"
+    );
+}
+
+/// `GET /v1/leases/{id}` judges the lease against the reloaded policy too.
+#[tokio::test]
+async fn revalidate_should_follow_the_reloaded_policy() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("policy.json");
+    write(&path, &with_pilot());
+    let broker = Broker::start(&path, None, Duration::ZERO).await;
+    let id = broker.mint_lease(PILOT).await;
+    assert_eq!(broker.revalidate_status(PILOT, &id).await, 200);
+
+    write(&path, &without_pilot());
+    sighup();
+    broker.wait_metric(OK_METRIC, 1).await;
+    assert_eq!(broker.revalidate_status(PILOT, &id).await, 403);
+
+    write(&path, &with_pilot());
+    sighup();
+    broker.wait_metric(OK_METRIC, 2).await;
+    assert_eq!(broker.revalidate_status(PILOT, &id).await, 200);
+}
+
+static CAPTURED: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+
+struct LogCapture(Arc<Mutex<Vec<String>>>);
+struct TextVisitor(String);
+
+impl tracing::field::Visit for TextVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={:?}", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = TextVisitor(event.metadata().name().to_string());
+        event.record(&mut visitor);
+        self.0.lock().expect("log lock").push(visitor.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Clears and returns the process-wide capture; callers hold `serial()`.
+fn capture_logs() -> Arc<Mutex<Vec<String>>> {
+    let logs = CAPTURED.get_or_init(|| {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _ = tracing::subscriber::set_global_default(LogCapture(Arc::clone(&logs)));
+        logs
+    });
+    logs.lock().expect("log lock").clear();
+    Arc::clone(logs)
+}
+
+#[tokio::test]
+async fn reload_should_log_the_rule_count_and_a_refusal_reason() {
+    let _serial = serial();
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("policy.json");
+    write(&path, &with_pilot());
+    let broker = Broker::start(&path, None, Duration::ZERO).await;
+
+    write(&path, &without_pilot());
+    sighup();
+    broker.wait_metric(OK_METRIC, 1).await;
+    write(&path, "{not json");
+    sighup();
+    broker.wait_metric(FAIL_METRIC, 1).await;
+
+    let text = logs.lock().expect("log lock").join("\n");
+    assert!(
+        text.contains("policy reloaded") && text.contains("rules=1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("keeping the active policy") && text.contains("line 1"),
+        "{text}"
+    );
+}
+
+/// A refusal log names the defect, never a value from the file (a pasted token, say).
+#[tokio::test]
+async fn refusal_log_should_not_quote_rule_contents() {
+    let _serial = serial();
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("policy.json");
+    write(&path, &with_pilot());
+    let broker = Broker::start(&path, None, Duration::ZERO).await;
+
+    let secret = "SENTINEL-tok-9f3a";
+    let bad = [
+        // schema error: serde quotes the offending string
+        format!(
+            r#"{{"rules":[{{"spiffe_id":"a","target":"b","source":"fake","max_ttl_secs":"{secret}"}}]}}"#
+        ),
+        // duplicate rule carrying the value in its identity
+        policy_json(&[rule(secret, "fake"), rule(secret, "fake")]),
+        // unknown source named with the value
+        policy_json(&[rule(PILOT, secret)]),
+    ];
+    for (i, content) in bad.iter().enumerate() {
+        write(&path, content);
+        sighup();
+        broker.wait_metric(FAIL_METRIC, i as u64 + 1).await;
+    }
+    let text = logs.lock().expect("log lock").join("\n");
+    assert!(text.contains("refused"), "no refusal logged: {text}");
+    assert!(!text.contains(secret), "rule contents in the log: {text}");
 }

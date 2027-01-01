@@ -131,6 +131,21 @@ pub struct Args {
     /// (SIGHUP still reloads)
     #[arg(long, env = "CRED_BROKER_POLICY_POLL_SECS", default_value_t = 5)]
     pub policy_poll_secs: u64,
+
+    /// Seconds between checks of the TLS cert, key and client CA files; 0 disables the check
+    /// (SIGHUP still reloads). Reuses the policy poll interval when unset.
+    #[arg(long, env = "CRED_BROKER_TLS_POLL_SECS")]
+    pub tls_poll_secs: Option<u64>,
+
+    /// After SIGTERM, keep accepting this many seconds so the endpoint is removed from load
+    /// balancers before the listener closes
+    #[arg(long, env = "CRED_BROKER_SHUTDOWN_DELAY_SECS", default_value_t = 5)]
+    pub shutdown_delay_secs: u64,
+
+    /// Then wait up to this many seconds for open requests to finish; keep the sum of both
+    /// below the pod's terminationGracePeriodSeconds
+    #[arg(long, env = "CRED_BROKER_DRAIN_SECS", default_value_t = 20)]
+    pub drain_secs: u64,
 }
 
 impl Args {

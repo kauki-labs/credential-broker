@@ -12,12 +12,16 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "credential-broker.labels" . | nindent 4 }}
-  annotations:
-    secret.reloader.stakater.com/reload: {{ .Values.tls.secretName | default "broker-tls" | quote }}
 spec:
   replicas: {{ .Values.replicas }}
+  # The broker reloads policy, cert, key and client CA in place and drains on SIGTERM, so a
+  # rollout starts the new pod before it stops the old one. Lease state lives in OpenBao KV
+  # behind compare-and-set, so two pods can overlap.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       {{- include "credential-broker.selectorLabels" . | nindent 6 }}
@@ -26,6 +30,8 @@ spec:
       labels:
         {{- include "credential-broker.selectorLabels" . | nindent 8 }}
     spec:
+      # SIGTERM handling keeps serving 5 s (shutdown delay), then drains up to 20 s.
+      terminationGracePeriodSeconds: 30
       enableServiceLinks: false
       serviceAccountName: {{ include "credential-broker.serviceAccountName" . }}
       automountServiceAccountToken: false

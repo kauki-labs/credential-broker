@@ -7,8 +7,8 @@ use credential_broker::{
     cli::Args,
     openbao::{OpenBaoClientBuilder, OpenBaoKvLeaseStore},
     policy::Policy,
-    reload::{spawn_reloader, PolicyHandle},
-    server::{serve_with_handle, TlsMaterial},
+    reload::{spawn_reloader, spawn_tls_reloader, AcceptorHandle, PolicyHandle, TlsPaths},
+    server::{serve_until, TlsMaterial},
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
     sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
 };
@@ -17,6 +17,10 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::io::stderr)
+        .init();
     let args = Args::parse();
     args.validate()?;
 
@@ -146,17 +150,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(listen = %args.listen, "credential-broker listening");
 
     let policy = PolicyHandle::new(policy);
-    let poll = (args.policy_poll_secs > 0).then(|| Duration::from_secs(args.policy_poll_secs));
-    let _reloader = spawn_reloader(args.policy.clone(), policy.clone(), sources.clone(), poll)?;
+    let poll = |secs: u64| (secs > 0).then(|| Duration::from_secs(secs));
+    let _policy_reloader = spawn_reloader(
+        args.policy.clone(),
+        policy.clone(),
+        sources.clone(),
+        poll(args.policy_poll_secs),
+    )?;
+    let acceptor = AcceptorHandle::from_material(&tls)?;
+    let _tls_reloader = spawn_tls_reloader(
+        TlsPaths {
+            cert: args.tls_cert.clone(),
+            key: args.tls_key.clone(),
+            client_ca: args.client_ca.clone(),
+        },
+        acceptor.clone(),
+        poll(args.tls_poll_secs.unwrap_or(args.policy_poll_secs)),
+    )?;
 
-    serve_with_handle(
+    // SIGTERM: keep serving for the delay (endpoint removal propagates), then drain and exit.
+    // Handler installed now: as PID 1 a process without one ignores SIGTERM.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let delay = Duration::from_secs(args.shutdown_delay_secs);
+    let shutdown = async move {
+        sigterm.recv().await;
+        tracing::info!("SIGTERM received; draining");
+        tokio::time::sleep(delay).await;
+    };
+
+    serve_until(
         listener,
-        &tls,
+        acceptor,
         policy,
         sources,
         store,
         audit,
         &args.spiffe_prefix,
+        shutdown,
+        Duration::from_secs(args.drain_secs),
     )
     .await?;
 

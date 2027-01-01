@@ -149,7 +149,7 @@ spec:
 | `service.type` | string | `"LoadBalancer"` | Kubernetes Service type (`LoadBalancer`, `ClusterIP`, or `NodePort`). |
 | `service.port` | int | `8443` | Service and container mTLS listen port. |
 | `service.loadBalancerIP` | string | `""` | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty). |
-| `tls.secretName` | string | `"broker-tls"` | TLS Secret mounted at `/tls` and watched via Stakater Reloader annotation. |
+| `tls.secretName` | string | `"broker-tls"` | TLS Secret mounted at `/tls`. The broker reloads cert, key and client CA in place; no restart or Reloader annotation is needed (requires an image with TLS reload). |
 | `tls.certManager.enabled` | bool | `false` | Render a `cert-manager.io/v1` `Certificate` resource. |
 | `tls.certManager.issuerRef.name` | string | `""` | `cert-manager` issuer name (required when `tls.certManager.enabled=true`). |
 | `tls.certManager.issuerRef.kind` | string | `"ClusterIssuer"` | `cert-manager` issuer kind (`ClusterIssuer` or `Issuer`). |

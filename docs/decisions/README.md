@@ -21,4 +21,4 @@ One record per active decision. A denied alternative is a footnote on the decisi
 | [installer-owned-apps](installer-owned-apps.md): each installer registers and owns their own App | accepted |
 | [license-agpl-commercial](license-agpl-commercial.md): AGPL-3.0 with a commercial license | accepted |
 | [kaneo-source-service-user](kaneo-source-service-user.md): Kaneo keys minted as a service user, revoke is the bound | accepted |
-| [policy-live-reload](policy-live-reload.md): policy reloads on SIGHUP or changed content; a bad file keeps the old policy | accepted |
+| [policy-live-reload](policy-live-reload.md): policy and TLS reload live, SIGTERM drains, rollouts are rolling | accepted |
