@@ -1,5 +1,6 @@
 //! Regression: `bao server -dev` also binds its API port + 1 (the cluster listener). Servers
 //! started side by side must not collide there, or one of them never becomes healthy.
+#[allow(dead_code)] // the shared helper has fields this test does not read
 mod common;
 
 use std::sync::{Arc, Barrier};
