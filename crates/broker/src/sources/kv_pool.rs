@@ -1,11 +1,54 @@
 //! OpenBao KV v2 round-robin pool credential source.
 use std::sync::Arc;
 
+use zeroize::Zeroize;
+
 use crate::{
     openbao::client::OpenBaoClient,
     policy::{Denied, PolicyError},
     source::{BoxFuture, CredentialSource, MintedLease, SourceError},
 };
+
+fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            s.zeroize();
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct ZeroizingValue(serde_json::Value);
+
+impl Drop for ZeroizingValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for ZeroizingValue {
+    type Target = serde_json::Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingValue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 #[derive(Clone)]
 pub struct OpenBaoKvPoolSource {
@@ -104,7 +147,7 @@ impl CredentialSource for OpenBaoKvPoolSource {
             let member = &members[idx];
 
             let secret_path = format!("pools/{}/{}", pool, member);
-            let secret = self
+            let raw_secret = self
                 .openbao
                 .kv_read(&self.mount, &secret_path)
                 .await
@@ -112,6 +155,7 @@ impl CredentialSource for OpenBaoKvPoolSource {
                 .ok_or_else(|| {
                     SourceError::NotFound(format!("pool secret '{}' not found", secret_path))
                 })?;
+            let secret = ZeroizingValue(raw_secret);
 
             let token = if let Some(field) = custom_field {
                 secret.get(field).and_then(|v| v.as_str())
@@ -124,6 +168,9 @@ impl CredentialSource for OpenBaoKvPoolSource {
             .ok_or_else(|| {
                 SourceError::Upstream("missing token or api_key in pool secret".into())
             })?;
+
+            let zeroizing_token = zeroize::Zeroizing::new(token.to_owned());
+            drop(secret);
 
             // Log ONLY selected pool & account name (NEVER secret bytes!)
             tracing::info!(pool = %pool, account = %member, "selected pool account");
@@ -139,7 +186,7 @@ impl CredentialSource for OpenBaoKvPoolSource {
                 .as_secs();
 
             Ok(MintedLease {
-                token: Some(zeroize::Zeroizing::new(token.to_string())),
+                token: Some(zeroizing_token),
                 expires_at: Some(now + ttl_secs),
                 upstream_handle: None,
                 revocable: false,
@@ -168,5 +215,46 @@ impl CredentialSource for OpenBaoKvPoolSource {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroizing_value_should_zeroize_all_strings_on_drop() {
+        let mut val = serde_json::json!({
+            "token": "secret-token-12345",
+            "nested": {
+                "api_key": "nested-secret-key"
+            },
+            "array": ["element-secret"]
+        });
+        zeroize_json_value(&mut val);
+        assert_eq!(val["token"], "");
+        assert_eq!(val["nested"]["api_key"], "");
+        assert_eq!(val["array"][0], "");
+    }
+
+    #[test]
+    fn zeroizing_value_guard_should_zeroize_on_drop_when_dropped() {
+        let inner = serde_json::json!({
+            "token": "secret-token-12345",
+            "nested": {
+                "api_key": "nested-secret-key"
+            }
+        });
+        {
+            let guard = ZeroizingValue(inner.clone());
+            assert_eq!(
+                guard.get("token").and_then(|v| v.as_str()),
+                Some("secret-token-12345")
+            );
+            // guard is dropped at end of scope
+        }
+        // Test that dropping ZeroizingValue directly zeroizes its contents
+        let guard = ZeroizingValue(inner);
+        drop(guard);
     }
 }

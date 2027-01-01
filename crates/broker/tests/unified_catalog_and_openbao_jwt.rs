@@ -733,13 +733,54 @@ async fn test_adversarial_bank_ceiling_widening_refused() {
     assert_eq!(status2, 403);
     assert_eq!(body2["error"], "scope-widening");
 
-    // 3. Check /metrics increments denials_total
+    // 3. (a) Try to request "sandbox/" against "sandbox/*:rw"
+    let (status3, body3, _) = harness
+        .request(
+            Some(client),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "memory-sandbox.apps.int.kauki.xyz",
+                "scope_narrow": {
+                    "mounts": [{"bank": "sandbox/", "mode": "ro"}]
+                }
+            })),
+            None,
+        )
+        .await
+        .expect("request 3");
+    assert_eq!(status3, 403);
+    assert_eq!(body3["error"], "scope-widening");
+
+    // 4. (b) Try duplicate bank mounts in same request
+    let (status4, body4, _) = harness
+        .request(
+            Some(client),
+            "POST",
+            "/v1/leases",
+            Some(&json!({
+                "target": "memory-sandbox.apps.int.kauki.xyz",
+                "scope_narrow": {
+                    "mounts": [
+                        {"bank": "org/curated", "mode": "ro"},
+                        {"bank": "org/curated", "mode": "rw"}
+                    ]
+                }
+            })),
+            None,
+        )
+        .await
+        .expect("request 4");
+    assert_eq!(status4, 403);
+    assert_eq!(body4["error"], "scope-widening");
+
+    // 5. Check /metrics increments denials_total
     let (m_status, _, m_text) = harness
         .request(Some(client), "GET", "/metrics", None, None)
         .await
         .expect("metrics");
     assert_eq!(m_status, 200);
-    assert!(m_text.contains("denials_total 2"));
+    assert!(m_text.contains("denials_total 4"));
 }
 
 #[tokio::test]

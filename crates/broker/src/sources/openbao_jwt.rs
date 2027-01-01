@@ -12,15 +12,19 @@ use crate::{
 };
 
 fn valid_bank_name(b: &str) -> bool {
-    if b.is_empty() || b.len() > 128 || b.contains("..") {
+    if !(1..=128).contains(&b.len()) {
         return false;
     }
-    let mut chars = b.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_alphanumeric() {
+    if b.starts_with('/') || b.ends_with('/') || b.contains("..") || b.contains("//") {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '/' || c == '-')
+    let bytes = b.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'/' || c == b'-')
 }
 
 #[derive(Clone)]
@@ -111,9 +115,21 @@ impl CredentialSource for OpenBaoJwtSource {
                 )));
             }
             if let Some(prefix) = pat.strip_suffix('*') {
-                if prefix.contains("..") {
+                if prefix.is_empty()
+                    || prefix.starts_with('/')
+                    || prefix.contains("..")
+                    || prefix.contains("//")
+                    || !prefix.as_bytes()[0].is_ascii_alphanumeric()
+                    || !prefix.bytes().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || c == b'.'
+                            || c == b'_'
+                            || c == b'/'
+                            || c == b'-'
+                    })
+                {
                     return Err(PolicyError::Invalid(format!(
-                        "pattern '{}' cannot contain '..'",
+                        "invalid wildcard bank pattern '{}'",
                         pat
                     )));
                 }
@@ -151,6 +167,7 @@ impl CredentialSource for OpenBaoJwtSource {
             .and_then(|v| v.as_array())
             .ok_or(Denied::ScopeWidening)?;
 
+        let mut seen_banks = std::collections::HashSet::new();
         for mount in mounts_arr {
             let bank = mount
                 .get("bank")
@@ -160,6 +177,10 @@ impl CredentialSource for OpenBaoJwtSource {
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .ok_or(Denied::ScopeWidening)?;
+
+            if !seen_banks.insert(bank) {
+                return Err(Denied::ScopeWidening);
+            }
 
             if !valid_bank_name(bank) || (mode != "ro" && mode != "rw") {
                 return Err(Denied::ScopeWidening);
@@ -183,7 +204,7 @@ impl CredentialSource for OpenBaoJwtSource {
                 }
 
                 if let Some(prefix) = pat.strip_suffix('*') {
-                    bank.starts_with(prefix)
+                    bank.starts_with(prefix) && bank.len() > prefix.len()
                 } else {
                     bank == pat
                 }
@@ -268,6 +289,13 @@ impl CredentialSource for OpenBaoJwtSource {
                 .await
                 .map_err(|e| SourceError::Upstream(format!("failed to sign jwt: {}", e)))?;
 
+            if raw_sig.len() != 64 {
+                return Err(SourceError::Upstream(format!(
+                    "invalid ed25519 signature length from openbao transit: expected 64 bytes, got {}",
+                    raw_sig.len()
+                )));
+            }
+
             let sig_b64 = URL_SAFE_NO_PAD.encode(&raw_sig);
             let token = format!("{}.{}", signing_input, sig_b64);
             let handle = format!("{}:{}", jti, exp);
@@ -323,5 +351,185 @@ impl CredentialSource for OpenBaoJwtSource {
         );
         let _ = writeln!(output, "# TYPE broker_revocation_gc_purged_total counter");
         let _ = writeln!(output, "broker_revocation_gc_purged_total {}", count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openbao::client::{OpenBaoAuth, OpenBaoClientBuilder};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn valid_bank_name_should_enforce_character_and_length_constraints() {
+        assert!(valid_bank_name("sandbox"));
+        assert!(valid_bank_name("sandbox/item"));
+        assert!(valid_bank_name("org/curated-1.0_v2"));
+        assert!(valid_bank_name("a"));
+
+        assert!(!valid_bank_name(""));
+        assert!(!valid_bank_name("/sandbox"));
+        assert!(!valid_bank_name("sandbox/"));
+        assert!(!valid_bank_name("sandbox//item"));
+        assert!(!valid_bank_name("sandbox/../other"));
+        assert!(!valid_bank_name(".."));
+        assert!(!valid_bank_name("sand box"));
+        assert!(!valid_bank_name("sandbox\n"));
+        assert!(!valid_bank_name("sandbox\r"));
+        assert!(!valid_bank_name("sandbox\0"));
+        assert!(!valid_bank_name(".sandbox"));
+        assert!(!valid_bank_name("-sandbox"));
+        assert!(!valid_bank_name("_sandbox"));
+
+        let long_bank = "a".repeat(129);
+        assert!(!valid_bank_name(&long_bank));
+        let max_bank = "a".repeat(128);
+        assert!(valid_bank_name(&max_bank));
+    }
+
+    #[test]
+    fn validate_scope_should_refuse_invalid_wildcards_and_banks() {
+        let dummy_client = Arc::new(tokio::runtime::Runtime::new().unwrap().block_on(async {
+            OpenBaoClientBuilder::new("http://127.0.0.1:9")
+                .with_auth(OpenBaoAuth::Token(Zeroizing::new("tok".into())))
+                .build()
+                .await
+                .unwrap()
+        }));
+        let source = OpenBaoJwtSource::new("transit", "key", "kv", "prefix", dummy_client);
+
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["org/curated:ro", "sandbox/*:rw"]}))
+            .is_ok());
+
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["*:rw"]}))
+            .is_err());
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["/*:rw"]}))
+            .is_err());
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["../*:rw"]}))
+            .is_err());
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["sandbox//*:rw"]}))
+            .is_err());
+        assert!(source
+            .validate_scope(&json!({"allowed_banks": ["sand box/*:rw"]}))
+            .is_err());
+    }
+
+    #[test]
+    fn validate_narrowing_should_refuse_trailing_slash_and_duplicates() {
+        let dummy_client = Arc::new(tokio::runtime::Runtime::new().unwrap().block_on(async {
+            OpenBaoClientBuilder::new("http://127.0.0.1:9")
+                .with_auth(OpenBaoAuth::Token(Zeroizing::new("tok".into())))
+                .build()
+                .await
+                .unwrap()
+        }));
+        let source = OpenBaoJwtSource::new("transit", "key", "kv", "prefix", dummy_client);
+        let rule_scope = json!({"allowed_banks": ["sandbox/*:rw", "org/curated:ro"]});
+
+        // (a) "sandbox/" rejected against sandbox/*:rw
+        let narrow_slash = json!({"mounts": [{"bank": "sandbox/", "mode": "ro"}]});
+        assert_eq!(
+            source.validate_narrowing(&rule_scope, Some(&narrow_slash)),
+            Err(Denied::ScopeWidening)
+        );
+
+        // "sandbox" without suffix rejected against sandbox/*:rw
+        let narrow_exact_prefix = json!({"mounts": [{"bank": "sandbox", "mode": "rw"}]});
+        assert_eq!(
+            source.validate_narrowing(&rule_scope, Some(&narrow_exact_prefix)),
+            Err(Denied::ScopeWidening)
+        );
+
+        // Valid wildcard child
+        let narrow_child = json!({"mounts": [{"bank": "sandbox/my-bank", "mode": "rw"}]});
+        assert!(source
+            .validate_narrowing(&rule_scope, Some(&narrow_child))
+            .is_ok());
+
+        // (b) duplicate bank mounts rejected
+        let duplicate_mounts = json!({
+            "mounts": [
+                {"bank": "org/curated", "mode": "ro"},
+                {"bank": "org/curated", "mode": "rw"}
+            ]
+        });
+        assert_eq!(
+            source.validate_narrowing(&rule_scope, Some(&duplicate_mounts)),
+            Err(Denied::ScopeWidening)
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_should_fail_closed_when_signature_is_not_64_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+
+                let body = if req_str.starts_with("GET /v1/transit/keys/") {
+                    r#"{"data": {"latest_version": 1}}"#
+                } else if req_str.starts_with("POST /v1/transit/sign/") {
+                    // "dHJ1bmNhdGVk" is base64 for "truncated" (9 bytes, not 64)
+                    r#"{"data": {"signature": "vault:v1:dHJ1bmNhdGVk"}}"#
+                } else {
+                    r#"{"errors": ["not found"]}"#
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Arc::new(
+            OpenBaoClientBuilder::new(format!("http://127.0.0.1:{}", port))
+                .with_auth(OpenBaoAuth::Token(Zeroizing::new("mock-token".into())))
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let source = OpenBaoJwtSource::new(
+            "transit",
+            "memory-token",
+            "broker",
+            "revocations/memory",
+            client,
+        );
+        let scope = json!({
+            "mounts": [{"bank": "sandbox/one", "mode": "rw"}],
+            "_spiffe_id": "spiffe://kauki.xyz/runner/test",
+            "_lease_id": "lease-0123456789abcdef0123456789abcdef"
+        });
+
+        let result = source.mint(&scope, 300).await;
+        match result {
+            Err(SourceError::Upstream(msg)) => {
+                assert!(
+                    msg.contains("expected 64 bytes"),
+                    "expected 64 bytes error message, got: {msg}"
+                );
+            }
+            Ok(_) => panic!("expected mint to fail on truncated signature"),
+            Err(e) => panic!("expected SourceError::Upstream, got: {e:?}"),
+        }
     }
 }

@@ -169,7 +169,7 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 
 fn is_forbidden_header(header: &str) -> bool {
     let lower = header.to_ascii_lowercase();
-    FORBIDDEN_HEADERS.contains(&lower.as_str())
+    FORBIDDEN_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-")
 }
 
 fn is_valid_header_name(s: &str) -> bool {
@@ -222,6 +222,15 @@ fn validate_injection(inj: &InjectionSpec) -> Result<(), PolicyError> {
         ));
     }
     if let Some(ref scheme) = inj.scheme {
+        if !is_valid_header_name(scheme) {
+            return Err(PolicyError::Invalid(format!("invalid scheme '{}'", scheme)));
+        }
+        if is_forbidden_header(scheme) {
+            return Err(PolicyError::Invalid(format!(
+                "forbidden scheme '{}'",
+                scheme
+            )));
+        }
         if contains_control_or_crlf(scheme) {
             return Err(PolicyError::Invalid(
                 "scheme contains control characters or CRLF".into(),
@@ -577,6 +586,96 @@ mod tests {
         ));
         assert!(matches!(
             Policy::parse(&make_json("a..b")),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn policy_should_refuse_when_header_or_extra_headers_start_with_proxy() {
+        let make_policy = |header: &str, extra_key: Option<&str>| {
+            let extra = if let Some(k) = extra_key {
+                format!(r#", "extra_headers": {{"{k}": "val"}}"#)
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{
+              "rules": [
+                {{
+                  "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+                  "target": "api.example.com",
+                  "source": "static",
+                  "max_ttl_secs": 3600,
+                  "upstream_url": "https://api.example.com",
+                  "delivery_mode": "direct",
+                  "injection": {{
+                    "header_name": "{header}"{extra}
+                  }}
+                }}
+              ]
+            }}"#
+            )
+        };
+
+        assert!(matches!(
+            Policy::parse(&make_policy("Proxy-Connection", None)),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("Proxy-Custom", None)),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("x-token", Some("Proxy-Connection"))),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("x-token", Some("Proxy-Custom"))),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn policy_should_refuse_when_injection_scheme_is_invalid() {
+        let make_policy = |scheme: &str| {
+            format!(
+                r#"{{
+              "rules": [
+                {{
+                  "spiffe_id": "spiffe://kauki.xyz/runner/pilot",
+                  "target": "api.example.com",
+                  "source": "static",
+                  "max_ttl_secs": 3600,
+                  "upstream_url": "https://api.example.com",
+                  "delivery_mode": "direct",
+                  "injection": {{
+                    "header_name": "authorization",
+                    "scheme": "{scheme}"
+                  }}
+                }}
+              ]
+            }}"#
+            )
+        };
+
+        assert!(matches!(
+            Policy::parse(&make_policy("")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("   ")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("Bearer Token")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("Bearer\\r\\n")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&make_policy("Proxy-Authorization")),
             Err(PolicyError::Invalid(_))
         ));
     }
