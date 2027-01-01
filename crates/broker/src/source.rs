@@ -147,6 +147,65 @@ pub struct LeaseRecord {
     /// Set while a supersede holds this lease: the one claimed supersede mints and releases it.
     #[serde(default)]
     pub superseding: bool,
+    /// Unix seconds when the current supersede claim was taken. `None` on a claim written
+    /// before this field existed.
+    #[serde(default)]
+    pub superseding_since: Option<u64>,
+}
+
+/// A supersede claim older than this counts as abandoned. A normal mint and release take seconds,
+/// but a degraded OpenBao or upstream (each call up to 10 s, plus logins) can outlast it, so the
+/// claim carries its stamp as an owner id: `abort_supersede` drops only the claim it took.
+pub const SUPERSEDE_CLAIM_TTL_SECS: u64 = 120;
+
+/// Seconds since the Unix epoch.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+impl LeaseRecord {
+    /// True while a supersede with a stamp holds this lease. A stamp up to one TTL ahead of `now`
+    /// (clock skew between replicas) still holds; one further ahead is a broken clock and counts
+    /// as abandoned, so it cannot lock the lease for as long as it is ahead. A claim with no stamp
+    /// is not judged here: see `supersede_claim_unstamped`.
+    pub fn supersede_claim_held(&self, now: u64) -> bool {
+        self.superseding
+            && self.superseding_since.is_some_and(|since| {
+                since <= now.saturating_add(SUPERSEDE_CLAIM_TTL_SECS)
+                    && now.saturating_sub(since) < SUPERSEDE_CLAIM_TTL_SECS
+            })
+    }
+
+    /// A claim written by a pod that predates the stamp. It may be live (rolling update), so the
+    /// store stamps it and treats it as held for one TTL rather than taking it over at once.
+    pub fn supersede_claim_unstamped(&self) -> bool {
+        self.superseding && self.superseding_since.is_none()
+    }
+
+    /// Takes the claim for a supersede that starts now.
+    pub fn take_supersede_claim(&mut self, now: u64) {
+        self.superseding = true;
+        self.superseding_since = Some(now);
+    }
+
+    /// Drops the claim.
+    pub fn release_supersede_claim(&mut self) {
+        self.superseding = false;
+        self.superseding_since = None;
+    }
+
+    /// Drops the claim only if it is the one stamped `claim`; true when it was dropped.
+    pub fn release_supersede_claim_if(&mut self, claim: u64) -> bool {
+        if self.superseding && self.superseding_since == Some(claim) {
+            self.release_supersede_claim();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl std::fmt::Debug for LeaseRecord {
@@ -166,6 +225,7 @@ impl std::fmt::Debug for LeaseRecord {
             .field("profile", &self.profile)
             .field("run_id", &self.run_id)
             .field("superseding", &self.superseding)
+            .field("superseding_since", &self.superseding_since)
             .finish()
     }
 }
@@ -177,6 +237,8 @@ pub enum StoreError {
 }
 
 /// Result of `LeaseStore::claim_supersede`.
+// LeaseRecord is large; these values are built once per request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupersedeClaim {
     /// This caller now holds the lease and alone may mint its replacement and release it.
@@ -204,7 +266,14 @@ pub trait LeaseStore: Send + Sync {
         lease_id: &'a str,
     ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>>;
     /// Drops a claim taken by `claim_supersede` when the supersede did not complete.
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
+    /// `claim` is the `superseding_since` of the record `claim_supersede` returned. Only the
+    /// claim that still carries that stamp is dropped, so a slow claimer whose claim was taken
+    /// over cannot clear the taker's.
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn mark_runner_locked<'a>(
         &'a self,
         spiffe_id: &'a str,
@@ -258,7 +327,7 @@ impl LeaseStore for InMemoryLeaseStore {
             let mut map = self.leases.write().await;
             if let Some(record) = map.get_mut(lease_id) {
                 record.revoked = true;
-                record.superseding = false;
+                record.release_supersede_claim();
             }
             Ok(())
         })
@@ -273,19 +342,29 @@ impl LeaseStore for InMemoryLeaseStore {
             Ok(match map.get_mut(lease_id) {
                 None => SupersedeClaim::Gone,
                 Some(record) if record.revoked => SupersedeClaim::Gone,
-                Some(record) if record.superseding => SupersedeClaim::Contended,
+                Some(record) if record.supersede_claim_unstamped() => {
+                    record.superseding_since = Some(unix_now());
+                    SupersedeClaim::Contended
+                }
+                Some(record) if record.supersede_claim_held(unix_now()) => {
+                    SupersedeClaim::Contended
+                }
                 Some(record) => {
-                    record.superseding = true;
+                    record.take_supersede_claim(unix_now());
                     SupersedeClaim::Claimed(record.clone())
                 }
             })
         })
     }
 
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             if let Some(record) = self.leases.write().await.get_mut(lease_id) {
-                record.superseding = false;
+                record.release_supersede_claim_if(claim);
             }
             Ok(())
         })

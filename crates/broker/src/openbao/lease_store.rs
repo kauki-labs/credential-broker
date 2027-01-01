@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use super::client::{OpenBaoClient, OpenBaoClientError};
 use crate::{
     audit::current_timestamp,
-    source::{BoxFuture, LeaseRecord, LeaseStore, StoreError, SupersedeClaim},
+    source::{unix_now, BoxFuture, LeaseRecord, LeaseStore, StoreError, SupersedeClaim},
 };
 
 /// Read-modify-write attempts before a contended lease is reported as a store error.
@@ -125,7 +125,7 @@ impl LeaseStore for OpenBaoKvLeaseStore {
             self.cas_update(lease_id, |record| {
                 let record = record?;
                 record.revoked = true;
-                record.superseding = false;
+                record.release_supersede_claim();
                 Some(())
             })
             .await?;
@@ -138,35 +138,52 @@ impl LeaseStore for OpenBaoKvLeaseStore {
         lease_id: &'a str,
     ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>> {
         Box::pin(async move {
+            enum Outcome {
+                Claimed(Box<LeaseRecord>),
+                Stamped,
+            }
             let mut contended = false;
             let claimed = self
                 .cas_update(lease_id, |record| {
                     contended = false;
                     let record = record?;
-                    contended = !record.revoked && record.superseding;
-                    if record.revoked || record.superseding {
+                    let now = unix_now();
+                    if record.revoked {
                         return None;
                     }
-                    record.superseding = true;
-                    Some(record.clone())
+                    if record.supersede_claim_unstamped() {
+                        // Maybe an older pod's live claim: stamp it and hold it for one TTL.
+                        record.superseding_since = Some(now);
+                        return Some(Outcome::Stamped);
+                    }
+                    contended = record.supersede_claim_held(now);
+                    if contended {
+                        return None;
+                    }
+                    record.take_supersede_claim(now);
+                    Some(Outcome::Claimed(Box::new(record.clone())))
                 })
                 .await?;
             Ok(match claimed {
-                Some(record) => SupersedeClaim::Claimed(record),
+                Some(Outcome::Claimed(record)) => SupersedeClaim::Claimed(*record),
+                Some(Outcome::Stamped) => SupersedeClaim::Contended,
                 None if contended => SupersedeClaim::Contended,
                 None => SupersedeClaim::Gone,
             })
         })
     }
 
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.cas_update(lease_id, |record| {
                 let record = record?;
-                if record.revoked || !record.superseding {
+                if record.revoked || !record.release_supersede_claim_if(claim) {
                     return None;
                 }
-                record.superseding = false;
                 Some(())
             })
             .await?;

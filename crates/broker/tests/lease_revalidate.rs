@@ -959,3 +959,72 @@ async fn test_adversarial_failed_delete_locks_the_runner() {
     assert_eq!(lockout.profile.as_deref(), Some("dev"));
     assert_eq!(lockout.run_id.as_deref(), Some("r9"));
 }
+
+/// Seeds `lease_id` with a supersede claim taken `age_secs` ago that nobody released, as a broker
+/// that died mid-supersede leaves it.
+async fn leave_claim(store: &InMemoryLeaseStore, lease_id: &str, age_secs: u64) {
+    let mut record = store.get(lease_id).await.expect("get").expect("lease");
+    record.superseding = true;
+    record.superseding_since = Some(now_secs() - age_secs);
+    store.put(record).await.expect("put");
+}
+
+/// A claim abandoned by a dead broker must not lock the lease forever (issue #38).
+#[tokio::test]
+async fn test_adversarial_abandoned_supersede_claim_expires() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Broker::start(&pki, POLICY, &upstream, &store).await;
+    let pilot = pki.runner(PILOT);
+    let (_, old) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    let old_id = lease_id(&old);
+    let body = json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id});
+
+    leave_claim(&store, &old_id, 3_600).await;
+    let (status, new) = broker.mint(&pilot, body.clone()).await;
+    assert_eq!(status, 201, "abandoned claim still blocks: {new}");
+    assert_eq!(
+        upstream.calls(),
+        (2, 1),
+        "one new mint, the old lease released"
+    );
+    let (status, _) = broker.revalidate(&pilot, &old_id).await;
+    assert_eq!(status, 410, "old lease must be revoked after the supersede");
+}
+
+/// A claim that is still young may belong to a mint in flight, so it still blocks.
+#[tokio::test]
+async fn test_adversarial_fresh_supersede_claim_still_blocks() {
+    let pki = Pki::new();
+    let upstream = FakeUpstream::new();
+    let store = InMemoryLeaseStore::new();
+    let broker = Broker::start(&pki, POLICY, &upstream, &store).await;
+    let pilot = pki.runner(PILOT);
+    let (_, old) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev"}),
+        )
+        .await;
+    let old_id = lease_id(&old);
+
+    leave_claim(&store, &old_id, 5).await;
+    let (status, resp) = broker
+        .mint(
+            &pilot,
+            json!({"target": "api.github.com", "profile": "dev", "supersedes": old_id}),
+        )
+        .await;
+    assert_eq!(status, 409, "{resp}");
+    assert_eq!(
+        upstream.calls(),
+        (1, 0),
+        "a blocked supersede must not mint"
+    );
+}
