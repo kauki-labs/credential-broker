@@ -153,6 +153,42 @@ pub struct LeaseRecord {
     pub superseding_since: Option<u64>,
 }
 
+/// A supersede claim older than this counts as abandoned. The claimer mints (a few upstream calls
+/// of 10 s at most each) and releases well inside it, so a live claim is never taken over.
+pub const SUPERSEDE_CLAIM_TTL_SECS: u64 = 120;
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+impl LeaseRecord {
+    /// True while a supersede holds this lease. A claim with no stamp (written before the field
+    /// existed) cannot be aged, so it counts as abandoned. A stamp in the future (clock skew
+    /// between replicas) counts as held.
+    pub fn supersede_claim_held(&self, now: u64) -> bool {
+        self.superseding
+            && self
+                .superseding_since
+                .is_some_and(|since| now.saturating_sub(since) < SUPERSEDE_CLAIM_TTL_SECS)
+    }
+
+    /// Takes the claim for a supersede that starts now.
+    pub fn take_supersede_claim(&mut self, now: u64) {
+        self.superseding = true;
+        self.superseding_since = Some(now);
+    }
+
+    /// Drops the claim.
+    pub fn release_supersede_claim(&mut self) {
+        self.superseding = false;
+        self.superseding_since = None;
+    }
+}
+
 impl std::fmt::Debug for LeaseRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LeaseRecord")
@@ -263,7 +299,7 @@ impl LeaseStore for InMemoryLeaseStore {
             let mut map = self.leases.write().await;
             if let Some(record) = map.get_mut(lease_id) {
                 record.revoked = true;
-                record.superseding = false;
+                record.release_supersede_claim();
             }
             Ok(())
         })
@@ -278,9 +314,11 @@ impl LeaseStore for InMemoryLeaseStore {
             Ok(match map.get_mut(lease_id) {
                 None => SupersedeClaim::Gone,
                 Some(record) if record.revoked => SupersedeClaim::Gone,
-                Some(record) if record.superseding => SupersedeClaim::Contended,
+                Some(record) if record.supersede_claim_held(unix_now()) => {
+                    SupersedeClaim::Contended
+                }
                 Some(record) => {
-                    record.superseding = true;
+                    record.take_supersede_claim(unix_now());
                     SupersedeClaim::Claimed(record.clone())
                 }
             })
@@ -290,7 +328,7 @@ impl LeaseStore for InMemoryLeaseStore {
     fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             if let Some(record) = self.leases.write().await.get_mut(lease_id) {
-                record.superseding = false;
+                record.release_supersede_claim();
             }
             Ok(())
         })

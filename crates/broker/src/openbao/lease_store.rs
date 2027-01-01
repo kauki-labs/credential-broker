@@ -9,6 +9,13 @@ use crate::{
     source::{BoxFuture, LeaseRecord, LeaseStore, StoreError, SupersedeClaim},
 };
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
 /// Read-modify-write attempts before a contended lease is reported as a store error.
 const CAS_ATTEMPTS: usize = 8;
 
@@ -125,7 +132,7 @@ impl LeaseStore for OpenBaoKvLeaseStore {
             self.cas_update(lease_id, |record| {
                 let record = record?;
                 record.revoked = true;
-                record.superseding = false;
+                record.release_supersede_claim();
                 Some(())
             })
             .await?;
@@ -143,11 +150,12 @@ impl LeaseStore for OpenBaoKvLeaseStore {
                 .cas_update(lease_id, |record| {
                     contended = false;
                     let record = record?;
-                    contended = !record.revoked && record.superseding;
-                    if record.revoked || record.superseding {
+                    let now = current_unix_secs();
+                    contended = !record.revoked && record.supersede_claim_held(now);
+                    if record.revoked || contended {
                         return None;
                     }
-                    record.superseding = true;
+                    record.take_supersede_claim(now);
                     Some(record.clone())
                 })
                 .await?;
@@ -166,7 +174,7 @@ impl LeaseStore for OpenBaoKvLeaseStore {
                 if record.revoked || !record.superseding {
                     return None;
                 }
-                record.superseding = false;
+                record.release_supersede_claim();
                 Some(())
             })
             .await?;

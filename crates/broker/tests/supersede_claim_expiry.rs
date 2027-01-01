@@ -53,8 +53,14 @@ async fn claim_is_stamped_and_fresh_claim_blocks(store: &dyn LeaseStore) {
         panic!("first claim must win");
     };
     let since = claimed.superseding_since.expect("claim is stamped");
-    assert!(now().abs_diff(since) <= 2, "stamp is the claim time: {since}");
-    assert_eq!(store.get("a").await.unwrap().unwrap().superseding_since, Some(since));
+    assert!(
+        now().abs_diff(since) <= 2,
+        "stamp is the claim time: {since}"
+    );
+    assert_eq!(
+        store.get("a").await.unwrap().unwrap().superseding_since,
+        Some(since)
+    );
     assert_eq!(
         store.claim_supersede("a").await.unwrap(),
         SupersedeClaim::Contended,
@@ -106,7 +112,10 @@ async fn releasing_clears_the_stamp(store: &dyn LeaseStore) {
     store.put(record("e")).await.unwrap();
     store.claim_supersede("e").await.unwrap();
     store.abort_supersede("e").await.unwrap();
-    assert_eq!(store.get("e").await.unwrap().unwrap().superseding_since, None);
+    assert_eq!(
+        store.get("e").await.unwrap().unwrap().superseding_since,
+        None
+    );
 
     store.claim_supersede("e").await.unwrap();
     store.mark_revoked("e").await.unwrap();
