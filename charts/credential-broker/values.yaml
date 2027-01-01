@@ -23,6 +23,9 @@ tls:
       kind: "ClusterIssuer"
     dnsNames: []
 
+# Optional pod hostAliases for custom /etc/hosts entries.
+hostAliases: []
+
 openbao:
   # OpenBao / Vault base URL reachable from the broker pod (required, e.g. https://openbao.example.internal:8200).
   addr: ""
@@ -39,6 +42,12 @@ github:
   appId: ""
   installationId: ""
   transitKey: "github-app"
+
+kaneo:
+  # Optional Kaneo API base URL (e.g. https://kaneo.apps.int.kauki.xyz).
+  apiBase: ""
+  # Optional OpenBao KV path storing the Kaneo service user (defaults to kaneo/service-user in broker).
+  kvPath: ""
 
 # Required SPIFFE ID prefix allowed to authenticate over mTLS (e.g. spiffe://example.org/runner/).
 spiffePrefix: ""

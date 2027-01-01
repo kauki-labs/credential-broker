@@ -127,6 +127,19 @@ jobs:
             --set image.digest="${DIGEST}" \
             --set openbao.addr=https://openbao.example.internal:8200 \
             --set spiffePrefix=spiffe://example.org/runner/ >/dev/null
+          # Positive render with hostAliases and kaneo values
+          OUT=$(helm template cb charts/credential-broker \
+            --set image.repository=registry.example.com/credential-broker \
+            --set image.digest="${DIGEST}" \
+            --set openbao.addr=https://openbao.example.internal:8200 \
+            --set spiffePrefix=spiffe://example.org/runner/ \
+            --set "hostAliases[0].ip=10.0.0.1" \
+            --set "hostAliases[0].hostnames[0]=kaneo.internal" \
+            --set kaneo.apiBase=https://kaneo.apps.int.kauki.xyz \
+            --set kaneo.kvPath=kaneo/service-user)
+          echo "$OUT" | grep -q "hostAliases:" || { echo "FAIL: hostAliases not rendered" >&2; exit 1; }
+          echo "$OUT" | grep -q -- "--kaneo-api-base=https://kaneo.apps.int.kauki.xyz" || { echo "FAIL: kaneo-api-base not rendered" >&2; exit 1; }
+          echo "$OUT" | grep -q -- "--kaneo-kv-path=kaneo/service-user" || { echo "FAIL: kaneo-kv-path not rendered" >&2; exit 1; }
           # Adversarial: missing image.repository must fail
           if helm template cb charts/credential-broker --set image.digest="${DIGEST}" --set openbao.addr=https://openbao.example.internal:8200 --set spiffePrefix=spiffe://example.org/runner/ >/dev/null 2>&1; then
             echo "FAIL: missing image.repository was accepted" >&2; exit 1

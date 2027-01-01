@@ -23,7 +23,7 @@ here=${BASH_SOURCE[0]%/*}; [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
 . "$here/lib-app-jwt.sh"
 
 # Defence in depth next to the install scope: names outside this list are refused here.
-allowed_repos=(sandy credential-broker)
+allowed_repos=(sandy credential-broker agent-memory ows-engine aperture workflows organization infra)
 
 mode="read"
 repos=()

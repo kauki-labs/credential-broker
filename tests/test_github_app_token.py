@@ -100,6 +100,23 @@ class CurlRequest(Base):
 
 
 class Arguments(Base):
+    def test_all_allowed_repositories_accepted(self):
+        allowed = (
+            "sandy",
+            "credential-broker",
+            "agent-memory",
+            "ows-engine",
+            "aperture",
+            "workflows",
+            "organization",
+            "infra",
+        )
+        for repo in allowed:
+            with self.subTest(repo):
+                r = self.run_tool(repo)
+                self.assertEqual(r.returncode, 0, f"repository {repo} was refused: {r.stderr}")
+                self.assertEqual(self.sent_body()["repositories"], [repo])
+
     def test_bad_repositories(self):
         cases = {
             "repo outside the allowlist": ["other-repo"],
