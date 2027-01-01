@@ -36,6 +36,10 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: credential-broker
           image: "{{ $repo }}@{{ $digest }}"
@@ -58,6 +62,12 @@ spec:
             - --openbao-transit-mount={{ .Values.openbao.transitMount }}
             - --openbao-kv-mount={{ .Values.openbao.kvMount }}
             - --github-transit-key={{ .Values.github.transitKey }}
+            {{- if and .Values.kaneo .Values.kaneo.apiBase }}
+            - --kaneo-api-base={{ .Values.kaneo.apiBase }}
+            {{- end }}
+            {{- if and .Values.kaneo .Values.kaneo.kvPath }}
+            - --kaneo-kv-path={{ .Values.kaneo.kvPath }}
+            {{- end }}
             - --spiffe-prefix={{ $spiffePrefix }}
           {{- if or .Values.github.appId .Values.github.installationId }}
           env:

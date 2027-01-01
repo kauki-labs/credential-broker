@@ -116,7 +116,7 @@ spec:
   sources:
     - repoURL: https://kauki-labs.github.io/credential-broker/charts
       chart: credential-broker
-      targetRevision: 0.1.1
+      targetRevision: 0.1.2
       helm:
         valueFiles:
           - $values/k8s/apps/credential-broker/values.yaml
@@ -154,6 +154,7 @@ spec:
 | `tls.certManager.issuerRef.name` | string | `""` | `cert-manager` issuer name (required when `tls.certManager.enabled=true`). |
 | `tls.certManager.issuerRef.kind` | string | `"ClusterIssuer"` | `cert-manager` issuer kind (`ClusterIssuer` or `Issuer`). |
 | `tls.certManager.dnsNames` | list | `[]` | DNS SANs for the `Certificate` (non-empty required when `tls.certManager.enabled=true`). |
+| `hostAliases` | list | `[]` | Optional pod hostAliases for custom `/etc/hosts` entries. |
 | `openbao.addr` | string | `""` (**required**) | OpenBao / Vault HTTPS base URL. |
 | `openbao.resolveHost` | string | `""` | Optional in-cluster service DNS override for TLS SNI / DNS resolution. |
 | `openbao.k8sRole` | string | `"credential-broker"` | OpenBao Kubernetes auth role bound to the broker ServiceAccount. |
@@ -165,6 +166,8 @@ spec:
 | `github.appId` | string | `""` | GitHub App ID (`GH_APP_ID` env var when non-empty). |
 | `github.installationId` | string | `""` | GitHub App Installation ID (`GH_APP_INSTALLATION_ID` env var when non-empty). |
 | `github.transitKey` | string | `"github-app"` | Transit key name used to sign GitHub App JWTs. |
+| `kaneo.apiBase` | string | `""` | Optional Kaneo API base URL (`--kaneo-api-base` flag when non-empty). |
+| `kaneo.kvPath` | string | `""` | Optional OpenBao KV path for Kaneo service user (`--kaneo-kv-path` flag when non-empty). |
 | `spiffePrefix` | string | `""` (**required**) | Allowed SPIFFE URI prefix for mTLS client certificates (e.g. `spiffe://example.org/runner/`). |
 | `policyJson` | string | example read-only rule | Static JSON policy mounted at `/etc/credential-broker/policy.json`. |
 | `clientCaPem` | string | placeholder comment | Public CA PEM mounted at `/etc/credential-broker/client-ca.crt` to verify runner client certs. |

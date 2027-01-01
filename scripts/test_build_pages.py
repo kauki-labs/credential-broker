@@ -18,6 +18,7 @@ import build_pages  # type: ignore[import-not-found]
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+CHART_NAME, CURRENT_VERSION = build_pages.read_chart_metadata(REPO_ROOT / "charts" / "credential-broker" / "Chart.yaml")
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -140,12 +141,12 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             self.assertIn('href="charts/"', root_html)
             self.assertIn('<pre class="mermaid">', charts_html)
             self.assertIn('href="../"', charts_html)
-            self.assertIn("credential-broker-0.1.1.tgz", charts_html)
+            self.assertIn(f"credential-broker-{CURRENT_VERSION}.tgz", charts_html)
             self.assertIn(
-                "https://kauki-labs.github.io/credential-broker/charts/credential-broker-0.1.1.tgz",
+                f"https://kauki-labs.github.io/credential-broker/charts/credential-broker-{CURRENT_VERSION}.tgz",
                 index_yaml,
             )
-            self.assertTrue((out_dir / "charts" / "credential-broker-0.1.1.tgz").is_file())
+            self.assertTrue((out_dir / "charts" / f"credential-broker-{CURRENT_VERSION}.tgz").is_file())
 
     def test_merges_existing_older_version_and_preserves_published_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,7 +159,7 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             shutil.copytree(REPO_ROOT / "charts" / "credential-broker", old_chart)
             chart_yaml = old_chart / "Chart.yaml"
             chart_yaml.write_text(
-                chart_yaml.read_text(encoding="utf-8").replace("version: 0.1.1", "version: 0.1.0"),
+                chart_yaml.read_text(encoding="utf-8").replace(f"version: {CURRENT_VERSION}", "version: 0.1.0"),
                 encoding="utf-8",
             )
             subprocess.run(
@@ -187,11 +188,11 @@ class BuildPagesIntegrationTest(unittest.TestCase):
                 server.server_close()
 
             self.assertTrue((out_dir / "charts" / "credential-broker-0.1.0.tgz").is_file())
-            self.assertTrue((out_dir / "charts" / "credential-broker-0.1.1.tgz").is_file())
+            self.assertTrue((out_dir / "charts" / f"credential-broker-{CURRENT_VERSION}.tgz").is_file())
             merged_index = (out_dir / "charts" / "index.yaml").read_text(encoding="utf-8")
             versions = [e.version for e in build_pages.parse_chart_entries(merged_index, "credential-broker")]
             self.assertIn("0.1.0", versions)
-            self.assertIn("0.1.1", versions)
+            self.assertIn(CURRENT_VERSION, versions)
 
     def test_preserves_already_published_current_version_immutably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,7 +201,7 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             live_charts = live_dir / "charts"
             live_charts.mkdir(parents=True)
 
-            published_tgz = live_charts / "credential-broker-0.1.1.tgz"
+            published_tgz = live_charts / f"credential-broker-{CURRENT_VERSION}.tgz"
             published_bytes = b"previously-published-immutable-tarball"
             published_tgz.write_bytes(published_bytes)
             published_digest = hashlib.sha256(published_bytes).hexdigest()
@@ -217,8 +218,8 @@ entries:
     digest: {published_digest}
     name: credential-broker
     urls:
-    - {base_http}/charts/credential-broker-0.1.1.tgz
-    version: 0.1.1
+    - {base_http}/charts/credential-broker-{CURRENT_VERSION}.tgz
+    version: {CURRENT_VERSION}
 generated: "2026-12-18T12:00:00Z"
 """,
                     encoding="utf-8",
@@ -234,7 +235,7 @@ generated: "2026-12-18T12:00:00Z"
                 server.shutdown()
                 server.server_close()
 
-            self.assertEqual((out_dir / "charts" / "credential-broker-0.1.1.tgz").read_bytes(), published_bytes)
+            self.assertEqual((out_dir / "charts" / f"credential-broker-{CURRENT_VERSION}.tgz").read_bytes(), published_bytes)
             entries = build_pages.parse_chart_entries(
                 (out_dir / "charts" / "index.yaml").read_text(encoding="utf-8"), "credential-broker"
             )
