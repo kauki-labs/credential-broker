@@ -1,8 +1,37 @@
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::Instant;
+
+/// Next candidate API port. `bao server -dev` also binds API port + 1 (the cluster listener), so
+/// each server reserves a pair, and one counter hands pairs out without overlap to every test
+/// thread of this process. Starts low in the ephemeral range, away from the OS's own picks.
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Returns an API port whose port and port + 1 are both free right now, never reused by this process.
+fn reserve_port_pair() -> u16 {
+    if NEXT_PORT.load(Ordering::SeqCst) == 0 {
+        // Random even start in 20000..=40000 from a port the OS just picked.
+        let seed = TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let start = 20_000 + (seed % 10_000) * 2;
+        let _ = NEXT_PORT.compare_exchange(0, start, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    loop {
+        let port = NEXT_PORT.fetch_add(2, Ordering::SeqCst);
+        assert!(port < 60_000, "ran out of dev server ports");
+        if TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+        {
+            return port;
+        }
+    }
+}
 
 /// RAII Drop guard for an OpenBao dev server instance.
 /// Ensures the process is terminated and temporary directory cleaned up on exit/panic.
@@ -18,9 +47,7 @@ pub struct OpenBaoServer {
 impl OpenBaoServer {
     /// Starts a throwaway `bao server -dev` bound to `127.0.0.1:<ephemeral-port>`.
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral port");
-        let port = listener.local_addr().expect("local_addr").port();
-        drop(listener);
+        let port = reserve_port_pair();
 
         let temp_dir = tempfile::Builder::new()
             .prefix("openbao-test-")
@@ -56,7 +83,7 @@ impl OpenBaoServer {
             .unwrap();
 
         let start = Instant::now();
-        let timeout = Duration::from_secs(10);
+        let timeout = Duration::from_secs(20);
         let health_url = format!("{}/v1/sys/health", server.address);
 
         let mut ready = false;
@@ -71,10 +98,14 @@ impl OpenBaoServer {
         }
 
         if !ready {
+            let exited = server
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
             server.stop();
             panic!(
-                "OpenBao dev server at port {} failed to become healthy within 10s",
-                port
+                "OpenBao dev server at port {} failed to become healthy within 20s (process exit: {:?})",
+                port, exited
             );
         }
 
