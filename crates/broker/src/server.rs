@@ -848,6 +848,28 @@ pub async fn serve_with_prefix(
     }
 }
 
+/// STUB (red step): serves a snapshot of the handle's policy.
+pub async fn serve_with_handle(
+    listener: TcpListener,
+    tls: &TlsMaterial,
+    handle: crate::reload::PolicyHandle,
+    sources: SourceRegistry,
+    store: Arc<dyn LeaseStore>,
+    audit: Arc<dyn AuditSink>,
+    spiffe_prefix: &str,
+) -> Result<(), ServeError> {
+    serve_with_prefix(
+        listener,
+        tls,
+        handle.load().as_ref().clone(),
+        sources,
+        store,
+        audit,
+        spiffe_prefix,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod spiffe_san {
     use rcgen::{CertificateParams, KeyPair, SanType};

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod cli;
 pub mod openbao;
 pub mod policy;
+pub mod reload;
 pub mod server;
 pub mod source;
 pub mod sources;
