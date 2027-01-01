@@ -8,7 +8,7 @@ use credential_broker::{
     openbao::{OpenBaoClientBuilder, OpenBaoKvLeaseStore},
     policy::Policy,
     reload::{spawn_reloader, spawn_tls_reloader, AcceptorHandle, PolicyHandle, TlsPaths},
-    server::{serve_until, TlsMaterial},
+    server::{serve_until, ServeLimits, TlsMaterial},
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
     sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
 };
@@ -187,7 +187,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit,
         &args.spiffe_prefix,
         shutdown,
-        Duration::from_secs(args.drain_secs),
+        ServeLimits {
+            drain: Duration::from_secs(args.drain_secs),
+            critical_wait: Duration::from_secs(args.critical_wait_secs),
+            idle_timeout: Duration::from_secs(args.idle_timeout_secs),
+            max_conn_age: Duration::from_secs(args.max_conn_age_secs),
+            ..ServeLimits::default()
+        },
     )
     .await?;
 

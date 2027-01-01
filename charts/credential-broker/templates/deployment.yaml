@@ -30,7 +30,7 @@ spec:
       labels:
         {{- include "credential-broker.selectorLabels" . | nindent 8 }}
     spec:
-      # SIGTERM handling keeps serving 5 s (shutdown delay), then drains up to 20 s.
+      # SIGTERM: serve 5 s (shutdown delay), drain up to 15 s, then wait up to 5 s for mints.
       terminationGracePeriodSeconds: 30
       enableServiceLinks: false
       serviceAccountName: {{ include "credential-broker.serviceAccountName" . }}

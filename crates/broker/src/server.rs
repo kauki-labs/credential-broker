@@ -10,7 +10,7 @@ use std::{
     future::Future,
     io,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -22,7 +22,7 @@ use hyper::{
     service::service_fn,
     Method, Request, Response, StatusCode,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
@@ -140,6 +140,18 @@ pub struct State {
     pub audit: Arc<dyn AuditSink>,
     pub spiffe_prefix: String,
     pub metrics: Metrics,
+    /// Mints between the policy check and the lease write. Shutdown waits for these: a cut
+    /// between the upstream mint and the store write would orphan a credential.
+    pub critical: AtomicUsize,
+}
+
+/// Decrements `State::critical` when a lease request task ends, however it ends.
+struct CriticalGuard(Arc<State>);
+
+impl Drop for CriticalGuard {
+    fn drop(&mut self) {
+        self.0.critical.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn reply(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
@@ -780,7 +792,24 @@ async fn handle(
         let Ok(traceparent) = read_traceparent(&req) else {
             return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
         };
-        handle_post_lease(&state, &spiffe_id, trace_id, traceparent, req).await
+        // Detached from the connection: dropping a connection (drain deadline, client hang-up)
+        // must not cancel a mint between the upstream call and the lease write.
+        state.critical.fetch_add(1, Ordering::SeqCst);
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let _done = CriticalGuard(Arc::clone(&task_state));
+            handle_post_lease(&task_state, &spiffe_id, trace_id, traceparent, req).await
+        });
+        match task.await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::error!(%e, "lease request task failed");
+                reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "internal"}),
+                )
+            }
+        }
     } else if req.method() == Method::GET && path.starts_with("/v1/leases/") {
         handle_get_lease(&state, &spiffe_id, &path["/v1/leases/".len()..]).await
     } else if req.method() == Method::DELETE && path.starts_with("/v1/leases/") {
@@ -838,6 +867,34 @@ pub async fn serve_with_prefix(
     .await
 }
 
+/// Time limits of the listener. `Default` is the production setting.
+#[derive(Clone, Copy, Debug)]
+pub struct ServeLimits {
+    /// After shutdown starts: how long open connections get to finish their request.
+    pub drain: Duration,
+    /// After the drain: how long a mint already past the policy check gets to reach the store.
+    pub critical_wait: Duration,
+    /// Close a keep-alive connection that sends no request header for this long.
+    pub idle_timeout: Duration,
+    /// Close any connection this old once its current request ends, so a client cannot stay
+    /// authenticated under a rotated-out client CA indefinitely.
+    pub max_conn_age: Duration,
+    /// Give up on a TLS handshake after this long.
+    pub handshake_timeout: Duration,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            drain: Duration::from_secs(15),
+            critical_wait: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(60),
+            max_conn_age: Duration::from_secs(600),
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
 /// Serve against a policy that a reloader may swap while running (see `reload::spawn_reloader`).
 /// The TLS material is fixed; use `serve_until` for reloadable TLS and graceful shutdown.
 pub async fn serve_with_handle(
@@ -858,14 +915,19 @@ pub async fn serve_with_handle(
         audit,
         spiffe_prefix,
         std::future::pending(),
-        Duration::ZERO,
+        ServeLimits {
+            drain: Duration::ZERO,
+            critical_wait: Duration::ZERO,
+            ..ServeLimits::default()
+        },
     )
     .await
 }
 
 /// Serve until `shutdown` resolves or the listener fails. After `shutdown`, stop accepting,
-/// ask every open connection to finish its current request and close, and wait up to `drain`
-/// for them; connections still open after that are dropped.
+/// ask every open connection to finish its current request and close, and wait up to
+/// `limits.drain` for them, then up to `limits.critical_wait` for mints past the policy check;
+/// connections still open after that are dropped.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_until(
     listener: TcpListener,
@@ -876,7 +938,7 @@ pub async fn serve_until(
     audit: Arc<dyn AuditSink>,
     spiffe_prefix: &str,
     shutdown: impl Future<Output = ()>,
-    drain: Duration,
+    limits: ServeLimits,
 ) -> Result<(), ServeError> {
     let state = Arc::new(State {
         policy,
@@ -886,6 +948,7 @@ pub async fn serve_until(
         audit,
         spiffe_prefix: spiffe_prefix.to_string(),
         metrics: Metrics::default(),
+        critical: AtomicUsize::new(0),
     });
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut conns = JoinSet::new();
@@ -893,7 +956,15 @@ pub async fn serve_until(
 
     loop {
         let (tcp, _) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(e) => {
+                    // EMFILE and friends are transient; returning would drop every open request.
+                    tracing::warn!(%e, "accept failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
             _ = &mut shutdown => break,
             // Reap finished connections so the set does not grow without bound.
             _ = conns.join_next(), if !conns.is_empty() => continue,
@@ -903,7 +974,9 @@ pub async fn serve_until(
         let state = Arc::clone(&state);
         let mut stop = stop_rx.clone();
         conns.spawn(async move {
-            let Ok(stream) = acceptor.accept(tcp).await else {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await
+            else {
                 return;
             };
             let auth = stream
@@ -920,6 +993,8 @@ pub async fn serve_until(
                 async move { Ok::<_, Infallible>(handle(state, auth, req).await) }
             });
             let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.idle_timeout)
                 .serve_connection(TokioIo::new(stream), service);
             tokio::pin!(conn);
             tokio::select! {
@@ -928,12 +1003,28 @@ pub async fn serve_until(
                     conn.as_mut().graceful_shutdown();
                     let _ = conn.await;
                 }
+                _ = tokio::time::sleep(limits.max_conn_age) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
             }
         });
     }
 
+    // Stop listening now: a client that still connects gets a refusal and can retry elsewhere,
+    // instead of waiting in the backlog until this process exits.
+    drop(listener);
     let _ = stop_tx.send(true);
-    let _ = tokio::time::timeout(drain, async { while conns.join_next().await.is_some() {} }).await;
+    let _ = tokio::time::timeout(limits.drain, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    let critical_deadline = tokio::time::Instant::now() + limits.critical_wait;
+    while state.critical.load(Ordering::SeqCst) > 0
+        && tokio::time::Instant::now() < critical_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     Ok(())
 }
 

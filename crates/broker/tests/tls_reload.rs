@@ -15,7 +15,7 @@ use credential_broker::{
     audit::MemoryAuditSink,
     policy::{Denied, Policy, PolicyError},
     reload::{spawn_tls_reloader, AcceptorHandle, PolicyHandle, TlsPaths},
-    server::serve_until,
+    server::{serve_until, ServeLimits},
     source::{
         validate_repo_write_narrowing, BoxFuture, CredentialSource, InMemoryLeaseStore,
         MintedLease, SourceError, SourceRegistry,
@@ -189,7 +189,7 @@ struct Broker {
 }
 
 impl Broker {
-    async fn start(paths: &TlsPaths, mint_delay: Duration, drain: Duration) -> Self {
+    async fn start(paths: &TlsPaths, mint_delay: Duration, limits: ServeLimits) -> Self {
         let tls = paths.read().expect("read tls");
         let handle = AcceptorHandle::from_material(&tls).expect("acceptor");
         let reloader = spawn_tls_reloader(
@@ -222,7 +222,7 @@ impl Broker {
                 async {
                     let _ = stopped.await;
                 },
-                drain,
+                limits,
             )
             .await;
         });
@@ -344,10 +344,19 @@ impl Broker {
         .await
     }
 
+    fn signal_stop(&mut self) {
+        let _ = self.stop.take().expect("stop once").send(());
+    }
+
+    /// Waits for `serve_until` to return after `signal_stop`.
+    async fn finish(&mut self) {
+        self.done.take().expect("done").await.expect("serve task");
+    }
+
     async fn shutdown(&mut self) -> Duration {
         let start = Instant::now();
-        let _ = self.stop.take().expect("stop once").send(());
-        self.done.take().expect("done").await.expect("serve task");
+        self.signal_stop();
+        self.finish().await;
         start.elapsed()
     }
 }
@@ -361,8 +370,12 @@ impl Drop for Broker {
     }
 }
 
-fn no_drain() -> Duration {
-    Duration::from_secs(1)
+fn limits() -> ServeLimits {
+    ServeLimits {
+        drain: Duration::from_secs(1),
+        critical_wait: Duration::from_secs(1),
+        ..ServeLimits::default()
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -372,7 +385,7 @@ fn no_drain() -> Duration {
 #[tokio::test]
 async fn server_cert_rotation_should_reach_new_connections_without_restart() {
     let env = Env::new();
-    let broker = Broker::start(&env.paths, Duration::ZERO, no_drain()).await;
+    let broker = Broker::start(&env.paths, Duration::ZERO, limits()).await;
     let runner = env.runners.runner();
     let old_ca = env.server_ca.cert.pem();
     assert_eq!(broker.mint(&old_ca, &runner).await, 201);
@@ -391,7 +404,7 @@ async fn server_cert_rotation_should_reach_new_connections_without_restart() {
 #[tokio::test]
 async fn client_ca_rotation_should_trust_the_new_ca_and_drop_the_old() {
     let env = Env::new();
-    let broker = Broker::start(&env.paths, Duration::ZERO, no_drain()).await;
+    let broker = Broker::start(&env.paths, Duration::ZERO, limits()).await;
     let server_ca = env.server_ca.cert.pem();
     let old_runner = env.runners.runner();
     assert_eq!(broker.mint(&server_ca, &old_runner).await, 201);
@@ -413,7 +426,7 @@ async fn client_ca_rotation_should_trust_the_new_ca_and_drop_the_old() {
 #[tokio::test]
 async fn open_connection_should_survive_a_ca_rotation() {
     let env = Env::new();
-    let broker = Broker::start(&env.paths, Duration::ZERO, no_drain()).await;
+    let broker = Broker::start(&env.paths, Duration::ZERO, limits()).await;
     let runner = env.runners.runner();
     let mut stream = broker
         .connect(&env.server_ca.cert.pem(), Some(&runner))
@@ -437,7 +450,7 @@ async fn open_connection_should_survive_a_ca_rotation() {
 #[tokio::test]
 async fn unusable_replacement_should_keep_the_old_material_and_client_auth() {
     let env = Env::new();
-    let broker = Broker::start(&env.paths, Duration::ZERO, no_drain()).await;
+    let broker = Broker::start(&env.paths, Duration::ZERO, limits()).await;
     let server_ca = env.server_ca.cert.pem();
     let runner = env.runners.runner();
     let good_cert = fs::read_to_string(&env.paths.cert).expect("cert");
@@ -517,7 +530,7 @@ async fn secret_symlink_swap_should_apply_without_a_signal() {
         key: dir.path().join("tls.key"),
         client_ca: dir.path().join("client-ca.crt"),
     };
-    let broker = Broker::start(&paths, Duration::ZERO, no_drain()).await;
+    let broker = Broker::start(&paths, Duration::ZERO, limits()).await;
     let old_runner = runners.runner();
     assert_eq!(broker.mint(&server_ca.cert.pem(), &old_runner).await, 201);
 
@@ -541,40 +554,50 @@ async fn secret_symlink_swap_should_apply_without_a_signal() {
 }
 
 // ----------------------------------------------------------------------------
-// Graceful shutdown
+// Graceful shutdown and connection limits
 // ----------------------------------------------------------------------------
 
-#[tokio::test]
-async fn shutdown_should_let_an_in_flight_request_finish() {
-    let env = Env::new();
-    let mut broker = Broker::start(
-        &env.paths,
-        Duration::from_millis(600),
-        Duration::from_secs(5),
-    )
-    .await;
-    let server_ca = env.server_ca.cert.pem();
-    let runner = env.runners.runner();
-    let addr = broker.addr;
-    let in_flight = {
-        let mut stream = broker
-            .connect(&server_ca, Some(&runner))
-            .await
-            .expect("connect");
-        tokio::spawn(async move {
-            Broker::send(
-                &mut stream,
-                "POST",
-                "/v1/leases",
-                &json!({"target": "api.github.com", "profile": "dev", "run_id": "r1"}),
-            )
-            .await
-        })
-    };
+fn mint_body() -> Value {
+    json!({"target": "api.github.com", "profile": "dev", "run_id": "r1"})
+}
+
+async fn wait_entered(broker: &Broker) {
     while !broker.entered.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let took = broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_should_let_an_in_flight_request_finish_and_refuse_new_clients() {
+    let env = Env::new();
+    let mut broker = Broker::start(
+        &env.paths,
+        Duration::from_millis(800),
+        ServeLimits {
+            drain: Duration::from_secs(5),
+            ..limits()
+        },
+    )
+    .await;
+    let runner = env.runners.runner();
+    let mut stream = broker
+        .connect(&env.server_ca.cert.pem(), Some(&runner))
+        .await
+        .expect("connect");
+    let addr = broker.addr;
+    let in_flight =
+        tokio::spawn(
+            async move { Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await },
+        );
+    wait_entered(&broker).await;
+    broker.signal_stop();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "listener still open during the drain"
+    );
+    let start = Instant::now();
+    broker.finish().await;
 
     assert_eq!(
         in_flight.await.expect("join"),
@@ -582,12 +605,8 @@ async fn shutdown_should_let_an_in_flight_request_finish() {
         "in-flight request was cut"
     );
     assert!(
-        took < Duration::from_secs(3),
-        "drain waited for the deadline: {took:?}"
-    );
-    assert!(
-        TcpStream::connect(addr).await.is_err(),
-        "listener still open after shutdown"
+        start.elapsed() < Duration::from_secs(3),
+        "drain waited for its deadline"
     );
 }
 
@@ -595,15 +614,22 @@ async fn shutdown_should_let_an_in_flight_request_finish() {
 #[tokio::test]
 async fn shutdown_should_close_idle_keep_alive_connections() {
     let env = Env::new();
-    let mut broker = Broker::start(&env.paths, Duration::ZERO, Duration::from_secs(10)).await;
+    let mut broker = Broker::start(
+        &env.paths,
+        Duration::ZERO,
+        ServeLimits {
+            drain: Duration::from_secs(10),
+            ..limits()
+        },
+    )
+    .await;
     let runner = env.runners.runner();
     let mut stream = broker
         .connect(&env.server_ca.cert.pem(), Some(&runner))
         .await
         .expect("connect");
-    let body = json!({"target": "api.github.com", "profile": "dev", "run_id": "r1"});
     assert_eq!(
-        Broker::send(&mut stream, "POST", "/v1/leases", &body).await,
+        Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await,
         201
     );
 
@@ -614,35 +640,141 @@ async fn shutdown_should_close_idle_keep_alive_connections() {
     );
 }
 
-/// A request that outlives the drain deadline is cut; shutdown does not wait for it.
+/// A mint past the policy check finishes even when it outlives the drain deadline, so no
+/// upstream credential is left without a lease record.
 #[tokio::test]
-async fn shutdown_should_stop_at_the_drain_deadline() {
+async fn shutdown_should_finish_a_mint_that_outlasts_the_drain() {
     let env = Env::new();
     let mut broker = Broker::start(
         &env.paths,
-        Duration::from_secs(5),
-        Duration::from_millis(300),
+        Duration::from_millis(1200),
+        ServeLimits {
+            drain: Duration::from_millis(300),
+            critical_wait: Duration::from_secs(4),
+            ..limits()
+        },
     )
     .await;
     let runner = env.runners.runner();
-    let server_ca = env.server_ca.cert.pem();
     let mut stream = broker
-        .connect(&server_ca, Some(&runner))
+        .connect(&env.server_ca.cert.pem(), Some(&runner))
         .await
         .expect("connect");
-    let slow = tokio::spawn(async move {
-        Broker::send(
-            &mut stream,
-            "POST",
-            "/v1/leases",
-            &json!({"target": "api.github.com", "profile": "dev", "run_id": "r1"}),
-        )
-        .await
-    });
-    while !broker.entered.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let slow =
+        tokio::spawn(
+            async move { Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await },
+        );
+    wait_entered(&broker).await;
     let took = broker.shutdown().await;
+    assert!(
+        took >= Duration::from_millis(800),
+        "did not wait for the mint: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "waited past the mint: {took:?}"
+    );
+    // The connection itself was cut at the drain deadline, but the lease was written:
+    // `serve_until` returned only after the mint task finished.
+    let _ = slow.await;
+}
+
+/// A peer that never finishes its handshake must not hold shutdown past the drain deadline.
+#[tokio::test]
+async fn shutdown_should_stop_at_the_drain_deadline_for_a_stalled_handshake() {
+    let env = Env::new();
+    let mut broker = Broker::start(
+        &env.paths,
+        Duration::ZERO,
+        ServeLimits {
+            drain: Duration::from_millis(300),
+            ..limits()
+        },
+    )
+    .await;
+    let _stalled = TcpStream::connect(broker.addr).await.expect("tcp");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let took = broker.shutdown().await;
+    assert!(took >= Duration::from_millis(250), "did not wait: {took:?}");
     assert!(took < Duration::from_secs(2), "deadline ignored: {took:?}");
-    assert_eq!(slow.await.expect("join"), 0);
+}
+
+#[tokio::test]
+async fn idle_connection_should_be_closed_after_the_idle_timeout() {
+    let env = Env::new();
+    let broker = Broker::start(
+        &env.paths,
+        Duration::ZERO,
+        ServeLimits {
+            idle_timeout: Duration::from_millis(300),
+            ..limits()
+        },
+    )
+    .await;
+    let runner = env.runners.runner();
+    let mut stream = broker
+        .connect(&env.server_ca.cert.pem(), Some(&runner))
+        .await
+        .expect("connect");
+    assert_eq!(
+        Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await,
+        201
+    );
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await,
+        0,
+        "idle connection still open"
+    );
+}
+
+/// After a client-CA rotation, a busy old connection is still closed once it is old enough.
+#[tokio::test]
+async fn connection_should_be_closed_after_the_max_age() {
+    let env = Env::new();
+    let broker = Broker::start(
+        &env.paths,
+        Duration::ZERO,
+        ServeLimits {
+            max_conn_age: Duration::from_millis(400),
+            ..limits()
+        },
+    )
+    .await;
+    let runner = env.runners.runner();
+    let mut stream = broker
+        .connect(&env.server_ca.cert.pem(), Some(&runner))
+        .await
+        .expect("connect");
+    assert_eq!(
+        Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await,
+        201
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        Broker::send(&mut stream, "POST", "/v1/leases", &mint_body()).await,
+        0,
+        "connection outlived its max age"
+    );
+}
+
+#[tokio::test]
+async fn stalled_handshake_should_be_dropped_after_the_handshake_timeout() {
+    let env = Env::new();
+    let broker = Broker::start(
+        &env.paths,
+        Duration::ZERO,
+        ServeLimits {
+            handshake_timeout: Duration::from_millis(300),
+            ..limits()
+        },
+    )
+    .await;
+    let mut raw = TcpStream::connect(broker.addr).await.expect("tcp");
+    let mut buf = [0u8; 8];
+    let read = tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "server kept a stalled handshake: {read:?}"
+    );
 }

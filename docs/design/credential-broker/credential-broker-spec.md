@@ -132,7 +132,8 @@ Adversarial (negative) tests:
 | Bad reload | SIGHUP after writing invalid JSON, an empty rule list or an unknown source | Old policy still applies; broker keeps serving; failure counted in `/metrics` |
 | ConfigMap swap | Swap the `..data` symlink to a new policy, no signal | New policy applies on the next poll after the kubelet sync |
 | Unusable TLS material | Empty client CA, garbage cert, or key that does not match the cert | Old cert and CA keep serving; a client without a certificate is still refused |
-| SIGTERM mid-request | Send shutdown while a mint is running | The mint finishes; idle connections close; exit within the drain deadline |
+| SIGTERM mid-request | Send shutdown while a mint is running | Listener closes at once; the mint finishes even past the drain deadline (bounded by the critical wait); idle connections close |
+| Long-lived connection | Keep a connection open across a client-CA rotation | Closed after the idle timeout, or the max connection age, whichever comes first |
 
 ## Block 4: Capability issue and verify
 
