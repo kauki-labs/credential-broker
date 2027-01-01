@@ -218,6 +218,8 @@ pub enum StoreError {
 }
 
 /// Result of `LeaseStore::claim_supersede`.
+// LeaseRecord is 208 bytes since `superseding_since`; these values are built once per request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupersedeClaim {
     /// This caller now holds the lease and alone may mint its replacement and release it.

@@ -10,6 +10,8 @@ use crate::{
 };
 
 /// Outcome of `GET /v1/leases/{id}`, decided in this order: ownership, gone, lockout, policy.
+// LeaseRecord is 208 bytes since `superseding_since`; these values are built once per request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// The runner may still hold the lease.
@@ -25,6 +27,8 @@ pub(crate) enum Verdict {
 }
 
 /// Outcome of the `supersedes` checks, all made before any mint.
+// LeaseRecord is 208 bytes since `superseding_since`; these values are built once per request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SupersedeCheck {
     /// The old lease may be superseded; it is released once the new lease exists.
