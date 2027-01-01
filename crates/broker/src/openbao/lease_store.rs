@@ -167,7 +167,11 @@ impl LeaseStore for OpenBaoKvLeaseStore {
         })
     }
 
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        _claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.cas_update(lease_id, |record| {
                 let record = record?;

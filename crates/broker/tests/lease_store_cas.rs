@@ -119,15 +119,17 @@ async fn test_adversarial_claim_abort_revoke_lifecycle_on_the_kv_store() {
     );
     store.put(record("lease-1")).await.unwrap();
 
-    assert!(matches!(
-        store.claim_supersede("lease-1").await.unwrap(),
-        SupersedeClaim::Claimed(_)
-    ));
+    let SupersedeClaim::Claimed(held) = store.claim_supersede("lease-1").await.unwrap() else {
+        panic!("first claim must win");
+    };
     assert_eq!(
         store.claim_supersede("lease-1").await.unwrap(),
         SupersedeClaim::Contended
     );
-    store.abort_supersede("lease-1").await.unwrap();
+    store
+        .abort_supersede("lease-1", held.superseding_since.unwrap())
+        .await
+        .unwrap();
     assert!(matches!(
         store.claim_supersede("lease-1").await.unwrap(),
         SupersedeClaim::Claimed(_)
@@ -141,6 +143,6 @@ async fn test_adversarial_claim_abort_revoke_lifecycle_on_the_kv_store() {
         SupersedeClaim::Gone
     );
     // Aborting a revoked lease must not resurrect it.
-    store.abort_supersede("lease-1").await.unwrap();
+    store.abort_supersede("lease-1", 0).await.unwrap();
     assert!(store.get("lease-1").await.unwrap().unwrap().revoked);
 }

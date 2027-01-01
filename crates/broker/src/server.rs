@@ -606,7 +606,8 @@ fn deny_supersede(
 /// A failed abort leaves the old lease claimed; it still expires and `DELETE` still works.
 async fn abort_claim(state: &State, claimed: Option<&LeaseRecord>) {
     if let Some(old) = claimed {
-        if let Err(e) = state.store.abort_supersede(&old.lease_id).await {
+        let claim = old.superseding_since.unwrap_or(0);
+        if let Err(e) = state.store.abort_supersede(&old.lease_id, claim).await {
             tracing::error!(lease_id = %old.lease_id, %e, "supersede claim abort failed");
         }
     }

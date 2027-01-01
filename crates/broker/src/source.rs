@@ -247,7 +247,14 @@ pub trait LeaseStore: Send + Sync {
         lease_id: &'a str,
     ) -> BoxFuture<'a, Result<SupersedeClaim, StoreError>>;
     /// Drops a claim taken by `claim_supersede` when the supersede did not complete.
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
+    /// `claim` is the `superseding_since` of the record `claim_supersede` returned. Only the
+    /// claim that still carries that stamp is dropped, so a slow claimer whose claim was taken
+    /// over cannot clear the taker's.
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn mark_runner_locked<'a>(
         &'a self,
         spiffe_id: &'a str,
@@ -327,7 +334,11 @@ impl LeaseStore for InMemoryLeaseStore {
         })
     }
 
-    fn abort_supersede<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn abort_supersede<'a>(
+        &'a self,
+        lease_id: &'a str,
+        _claim: u64,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             if let Some(record) = self.leases.write().await.get_mut(lease_id) {
                 record.release_supersede_claim();
