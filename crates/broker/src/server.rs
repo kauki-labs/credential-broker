@@ -36,6 +36,7 @@ use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Ve
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
     policy::Policy,
+    reload::PolicyHandle,
     source::{LeaseRecord, LeaseStore, SourceRegistry, SupersedeClaim},
 };
 
@@ -130,7 +131,7 @@ pub struct Metrics {
 }
 
 pub struct State {
-    pub policy: Policy,
+    pub policy: PolicyHandle,
     pub sources: SourceRegistry,
     pub store: Arc<dyn LeaseStore>,
     pub audit: Arc<dyn AuditSink>,
@@ -345,7 +346,9 @@ async fn handle_post_lease(
     }
 
     // 2. Policy decision
-    let rule = match state.policy.decide(spiffe_id, &parsed_body.target) {
+    // One snapshot per request: a reload mid-request does not change the policy it runs on.
+    let policy = state.policy.load();
+    let rule = match policy.decide(spiffe_id, &parsed_body.target) {
         Ok(rule) => rule,
         Err(denied) => {
             state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
@@ -674,7 +677,7 @@ async fn handle_get_lease(state: &State, spiffe_id: &str, lease_id: &str) -> Res
         return reply(StatusCode::NOT_FOUND, json!({"error": "not-found"}));
     }
     let verdict = revalidate(
-        &state.policy,
+        &state.policy.load(),
         state.store.as_ref(),
         spiffe_id,
         lease_id,
@@ -714,6 +717,7 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
     let revoked = state.metrics.revoked_total.load(Ordering::Relaxed);
     let denials = state.metrics.denials_total.load(Ordering::Relaxed);
     let lockouts = state.metrics.lockouts_total.load(Ordering::Relaxed);
+    let (reloads_ok, reloads_failed) = state.policy.reload_counts();
 
     let body = format!(
         "# HELP credbroker_leases_minted_total Total leases minted\n\
@@ -727,8 +731,12 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
          credbroker_denials_total {}\n\
          # HELP credbroker_lockouts_total Runners locked after a failed upstream release\n\
          # TYPE credbroker_lockouts_total counter\n\
-         credbroker_lockouts_total {}\n",
-        minted, revoked, denials, lockouts
+         credbroker_lockouts_total {}\n\
+         # HELP credbroker_policy_reloads_total Policy reload attempts by result\n\
+         # TYPE credbroker_policy_reloads_total counter\n\
+         credbroker_policy_reloads_total{{result=\"success\"}} {}\n\
+         credbroker_policy_reloads_total{{result=\"failure\"}} {}\n",
+        minted, revoked, denials, lockouts, reloads_ok, reloads_failed
     );
 
     Response::builder()
@@ -810,6 +818,28 @@ pub async fn serve_with_prefix(
     audit: Arc<dyn AuditSink>,
     spiffe_prefix: &str,
 ) -> Result<(), ServeError> {
+    serve_with_handle(
+        listener,
+        tls,
+        PolicyHandle::new(policy),
+        sources,
+        store,
+        audit,
+        spiffe_prefix,
+    )
+    .await
+}
+
+/// Serve against a policy that a reloader may swap while running (see `reload::spawn_reloader`).
+pub async fn serve_with_handle(
+    listener: TcpListener,
+    tls: &TlsMaterial,
+    policy: PolicyHandle,
+    sources: SourceRegistry,
+    store: Arc<dyn LeaseStore>,
+    audit: Arc<dyn AuditSink>,
+    spiffe_prefix: &str,
+) -> Result<(), ServeError> {
     let acceptor = acceptor(tls)?;
     let state = Arc::new(State {
         policy,
@@ -846,28 +876,6 @@ pub async fn serve_with_prefix(
                 .await;
         });
     }
-}
-
-/// STUB (red step): serves a snapshot of the handle's policy.
-pub async fn serve_with_handle(
-    listener: TcpListener,
-    tls: &TlsMaterial,
-    handle: crate::reload::PolicyHandle,
-    sources: SourceRegistry,
-    store: Arc<dyn LeaseStore>,
-    audit: Arc<dyn AuditSink>,
-    spiffe_prefix: &str,
-) -> Result<(), ServeError> {
-    serve_with_prefix(
-        listener,
-        tls,
-        handle.load().as_ref().clone(),
-        sources,
-        store,
-        audit,
-        spiffe_prefix,
-    )
-    .await
 }
 
 #[cfg(test)]

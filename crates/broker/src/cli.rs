@@ -126,6 +126,11 @@ pub struct Args {
         default_value = "spiffe://kauki.xyz/runner/"
     )]
     pub spiffe_prefix: String,
+
+    /// Seconds between checks of the policy file for changed content; 0 disables the check
+    /// (SIGHUP still reloads)
+    #[arg(long, env = "CRED_BROKER_POLICY_POLL_SECS", default_value_t = 5)]
+    pub policy_poll_secs: u64,
 }
 
 impl Args {

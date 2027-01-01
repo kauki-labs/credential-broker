@@ -107,7 +107,9 @@ Adversarial (negative) tests:
 **Purpose.** Map a runner identity and a requested action to a credential type, a mode and the
 narrowest scope.
 **Architecture.** Rules `{identity, action, targets, credential type, mode, max TTL}` loaded from
-versioned files. Evaluation is deny by default.
+versioned files. Evaluation is deny by default. The loaded policy reloads live (SIGHUP, or a
+changed file); a file that fails to parse or validate never replaces the active one, and each
+request runs on one policy snapshot ([decision](../../decisions/policy-live-reload.md)).
 **Interfaces.** Input: identity, action, target, requested TTL. Output: an allow with mode and
 scope, or a denial with a reason code. Config surface: the policy files.
 **Satisfies:** REQ-1, REQ-2.
@@ -127,6 +129,8 @@ Adversarial (negative) tests:
 | Target outside rule | Right action, other repo | Deny |
 | Widening request | Ask for more permissions than the action maps to | Deny; the request body never widens scope |
 | Empty or missing policy file | Start with no policy | Broker refuses to start, or denies everything and says so |
+| Bad reload | SIGHUP after writing invalid JSON, an empty rule list or an unknown source | Old policy still applies; broker keeps serving; failure counted in `/metrics` |
+| ConfigMap swap | Swap the `..data` symlink to a new policy, no signal | New policy applies within the poll interval |
 
 ## Block 4: Capability issue and verify
 

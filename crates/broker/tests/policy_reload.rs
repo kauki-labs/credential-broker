@@ -2,7 +2,9 @@
 //! changes (including a Kubernetes ConfigMap symlink swap), keeps the old policy when the new one
 //! is bad, and counts reloads in `/metrics`.
 //!
-//! SIGHUP is process-wide, so every test in this file holds `serial()`.
+//! SIGHUP is process-wide, so every test in this file holds `serial()` for its whole run,
+//! across awaits. Each test owns its runtime, so the guard cannot deadlock a worker.
+#![allow(clippy::await_holding_lock)]
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -303,7 +305,10 @@ impl Broker {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("{name} never reached {want}, is {}", self.metric(name).await);
+        panic!(
+            "{name} never reached {want}, is {}",
+            self.metric(name).await
+        );
     }
 }
 
@@ -363,7 +368,11 @@ async fn sighup_should_keep_old_policy_when_new_file_is_invalid() {
         write(&path, content);
         sighup();
         broker.wait_metric(FAIL_METRIC, i as u64 + 1).await;
-        assert_eq!(broker.mint_status(PILOT).await, 201, "old policy lost on {content}");
+        assert_eq!(
+            broker.mint_status(PILOT).await,
+            201,
+            "old policy lost on {content}"
+        );
     }
     assert_eq!(broker.metric(OK_METRIC).await, 0);
 }
@@ -380,7 +389,11 @@ async fn poll_should_not_retry_an_unchanged_invalid_file() {
     write(&path, "{not json");
     broker.wait_metric(FAIL_METRIC, 1).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(broker.metric(FAIL_METRIC).await, 1, "same bad content retried");
+    assert_eq!(
+        broker.metric(FAIL_METRIC).await,
+        1,
+        "same bad content retried"
+    );
 
     write(&path, &without_pilot());
     broker.wait_metric(OK_METRIC, 1).await;

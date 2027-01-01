@@ -1,5 +1,5 @@
 //! Credential broker CLI binary.
-use std::{fs, sync::Arc};
+use std::{fs, sync::Arc, time::Duration};
 
 use clap::Parser;
 use credential_broker::{
@@ -7,7 +7,8 @@ use credential_broker::{
     cli::Args,
     openbao::{OpenBaoClientBuilder, OpenBaoKvLeaseStore},
     policy::Policy,
-    server::{serve_with_prefix, TlsMaterial},
+    reload::{spawn_reloader, PolicyHandle},
+    server::{serve_with_handle, TlsMaterial},
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
     sources::{OpenBaoKvSource, OpenBaoTransitGithub, OpenRouterLeaseSource},
 };
@@ -144,7 +145,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, "credential-broker listening");
 
-    serve_with_prefix(
+    let policy = PolicyHandle::new(policy);
+    let poll = (args.policy_poll_secs > 0).then(|| Duration::from_secs(args.policy_poll_secs));
+    let _reloader = spawn_reloader(args.policy.clone(), policy.clone(), sources.clone(), poll)?;
+
+    serve_with_handle(
         listener,
         &tls,
         policy,

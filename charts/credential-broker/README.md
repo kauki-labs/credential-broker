@@ -169,7 +169,7 @@ spec:
 | `kaneo.apiBase` | string | `""` | Optional Kaneo API base URL (`--kaneo-api-base` flag when non-empty). |
 | `kaneo.kvPath` | string | `""` | Optional OpenBao KV path for Kaneo service user (`--kaneo-kv-path` flag when non-empty). |
 | `spiffePrefix` | string | `""` (**required**) | Allowed SPIFFE URI prefix for mTLS client certificates (e.g. `spiffe://example.org/runner/`). |
-| `policyJson` | string | example read-only rule | Static JSON policy mounted at `/etc/credential-broker/policy.json`. |
+| `policyJson` | string | example read-only rule | JSON policy mounted at `/etc/credential-broker/policy.json`. The broker reloads it on change (poll, default 5 s) and on SIGHUP; a bad file keeps the old policy. |
 | `clientCaPem` | string | placeholder comment | Public CA PEM mounted at `/etc/credential-broker/client-ca.crt` to verify runner client certs. |
 | `resources` | object | `cpu: 25m`, `mem: 32Mi/128Mi` | Container resource requests and limits. |
 | `limitRange.enabled` | bool | `true` | Render a namespace `LimitRange`. |
