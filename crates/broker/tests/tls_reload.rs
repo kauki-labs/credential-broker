@@ -121,7 +121,7 @@ impl CredentialSource for FakeSource {
             self.entered.store(true, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             Ok(MintedLease {
-                token: "ghs_fake".into(),
+                token: Some(zeroize::Zeroizing::new("ghs_fake".to_string())),
                 expires_at: Some(
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
