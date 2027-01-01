@@ -7,11 +7,13 @@ mod revalidate;
 
 use std::{
     convert::Infallible,
+    future::Future,
     io,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use http_body_util::{BodyExt, Full};
@@ -20,7 +22,7 @@ use hyper::{
     service::service_fn,
     Method, Request, Response, StatusCode,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
@@ -28,7 +30,7 @@ use rustls::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tokio_rustls::TlsAcceptor;
 use x509_parser::extensions::GeneralName;
 
@@ -36,6 +38,7 @@ use self::revalidate::{check_supersede, now_secs, revalidate, SupersedeCheck, Ve
 use crate::{
     audit::{current_timestamp, AuditEvent, AuditSink},
     policy::Policy,
+    reload::{AcceptorHandle, PolicyHandle},
     source::{LeaseRecord, LeaseStore, SourceRegistry, SupersedeClaim},
 };
 
@@ -57,7 +60,7 @@ pub enum ServeError {
     Io(#[from] io::Error),
 }
 
-fn acceptor(tls: &TlsMaterial) -> Result<TlsAcceptor, ServeError> {
+pub(crate) fn build_acceptor(tls: &TlsMaterial) -> Result<TlsAcceptor, ServeError> {
     let bad = |e: &dyn std::fmt::Display| ServeError::Tls(e.to_string());
     let mut roots = RootCertStore::empty();
     for ca in CertificateDer::pem_slice_iter(tls.client_ca_pem.as_bytes()) {
@@ -130,12 +133,25 @@ pub struct Metrics {
 }
 
 pub struct State {
-    pub policy: Policy,
+    pub policy: PolicyHandle,
+    pub tls: AcceptorHandle,
     pub sources: SourceRegistry,
     pub store: Arc<dyn LeaseStore>,
     pub audit: Arc<dyn AuditSink>,
     pub spiffe_prefix: String,
     pub metrics: Metrics,
+    /// Mints between the policy check and the lease write. Shutdown waits for these: a cut
+    /// between the upstream mint and the store write would orphan a credential.
+    pub critical: AtomicUsize,
+}
+
+/// Decrements `State::critical` when a lease request task ends, however it ends.
+struct CriticalGuard(Arc<State>);
+
+impl Drop for CriticalGuard {
+    fn drop(&mut self) {
+        self.0.critical.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn reply(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
@@ -345,7 +361,9 @@ async fn handle_post_lease(
     }
 
     // 2. Policy decision
-    let rule = match state.policy.decide(spiffe_id, &parsed_body.target) {
+    // One snapshot per request: a reload mid-request does not change the policy it runs on.
+    let policy = state.policy.load();
+    let rule = match policy.decide(spiffe_id, &parsed_body.target) {
         Ok(rule) => rule,
         Err(denied) => {
             state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
@@ -674,7 +692,7 @@ async fn handle_get_lease(state: &State, spiffe_id: &str, lease_id: &str) -> Res
         return reply(StatusCode::NOT_FOUND, json!({"error": "not-found"}));
     }
     let verdict = revalidate(
-        &state.policy,
+        &state.policy.load(),
         state.store.as_ref(),
         spiffe_id,
         lease_id,
@@ -714,6 +732,8 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
     let revoked = state.metrics.revoked_total.load(Ordering::Relaxed);
     let denials = state.metrics.denials_total.load(Ordering::Relaxed);
     let lockouts = state.metrics.lockouts_total.load(Ordering::Relaxed);
+    let (reloads_ok, reloads_failed) = state.policy.reload_counts();
+    let (tls_ok, tls_failed) = state.tls.reload_counts();
 
     let body = format!(
         "# HELP credbroker_leases_minted_total Total leases minted\n\
@@ -727,8 +747,16 @@ fn handle_metrics(state: &State) -> Response<Full<Bytes>> {
          credbroker_denials_total {}\n\
          # HELP credbroker_lockouts_total Runners locked after a failed upstream release\n\
          # TYPE credbroker_lockouts_total counter\n\
-         credbroker_lockouts_total {}\n",
-        minted, revoked, denials, lockouts
+         credbroker_lockouts_total {}\n\
+         # HELP credbroker_policy_reloads_total Policy reloads judged, by result; unchanged bad content counts once\n\
+         # TYPE credbroker_policy_reloads_total counter\n\
+         credbroker_policy_reloads_total{{result=\"success\"}} {}\n\
+         credbroker_policy_reloads_total{{result=\"failure\"}} {}\n\
+         # HELP credbroker_tls_reloads_total TLS cert, key and client CA reloads judged, by result\n\
+         # TYPE credbroker_tls_reloads_total counter\n\
+         credbroker_tls_reloads_total{{result=\"success\"}} {}\n\
+         credbroker_tls_reloads_total{{result=\"failure\"}} {}\n",
+        minted, revoked, denials, lockouts, reloads_ok, reloads_failed, tls_ok, tls_failed
     );
 
     Response::builder()
@@ -764,7 +792,24 @@ async fn handle(
         let Ok(traceparent) = read_traceparent(&req) else {
             return reply(StatusCode::BAD_REQUEST, json!({"error": "bad-request"}));
         };
-        handle_post_lease(&state, &spiffe_id, trace_id, traceparent, req).await
+        // Detached from the connection: dropping a connection (drain deadline, client hang-up)
+        // must not cancel a mint between the upstream call and the lease write.
+        state.critical.fetch_add(1, Ordering::SeqCst);
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let _done = CriticalGuard(Arc::clone(&task_state));
+            handle_post_lease(&task_state, &spiffe_id, trace_id, traceparent, req).await
+        });
+        match task.await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::error!(%e, "lease request task failed");
+                reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "internal"}),
+                )
+            }
+        }
     } else if req.method() == Method::GET && path.starts_with("/v1/leases/") {
         handle_get_lease(&state, &spiffe_id, &path["/v1/leases/".len()..]).await
     } else if req.method() == Method::DELETE && path.starts_with("/v1/leases/") {
@@ -810,22 +855,128 @@ pub async fn serve_with_prefix(
     audit: Arc<dyn AuditSink>,
     spiffe_prefix: &str,
 ) -> Result<(), ServeError> {
-    let acceptor = acceptor(tls)?;
+    serve_with_handle(
+        listener,
+        tls,
+        PolicyHandle::new(policy),
+        sources,
+        store,
+        audit,
+        spiffe_prefix,
+    )
+    .await
+}
+
+/// Time limits of the listener. `Default` is the production setting.
+#[derive(Clone, Copy, Debug)]
+pub struct ServeLimits {
+    /// After shutdown starts: how long open connections get to finish their request.
+    pub drain: Duration,
+    /// After the drain: how long a mint already past the policy check gets to reach the store.
+    pub critical_wait: Duration,
+    /// Close a keep-alive connection that sends no request header for this long.
+    pub idle_timeout: Duration,
+    /// Close any connection this old once its current request ends, so a client cannot stay
+    /// authenticated under a rotated-out client CA indefinitely.
+    pub max_conn_age: Duration,
+    /// Give up on a TLS handshake after this long.
+    pub handshake_timeout: Duration,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            drain: Duration::from_secs(15),
+            critical_wait: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(60),
+            max_conn_age: Duration::from_secs(600),
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Serve against a policy that a reloader may swap while running (see `reload::spawn_reloader`).
+/// The TLS material is fixed; use `serve_until` for reloadable TLS and graceful shutdown.
+pub async fn serve_with_handle(
+    listener: TcpListener,
+    tls: &TlsMaterial,
+    policy: PolicyHandle,
+    sources: SourceRegistry,
+    store: Arc<dyn LeaseStore>,
+    audit: Arc<dyn AuditSink>,
+    spiffe_prefix: &str,
+) -> Result<(), ServeError> {
+    serve_until(
+        listener,
+        AcceptorHandle::from_material(tls)?,
+        policy,
+        sources,
+        store,
+        audit,
+        spiffe_prefix,
+        std::future::pending(),
+        ServeLimits {
+            drain: Duration::ZERO,
+            critical_wait: Duration::ZERO,
+            ..ServeLimits::default()
+        },
+    )
+    .await
+}
+
+/// Serve until `shutdown` resolves or the listener fails. After `shutdown`, stop accepting,
+/// ask every open connection to finish its current request and close, and wait up to
+/// `limits.drain` for them, then up to `limits.critical_wait` for mints past the policy check;
+/// connections still open after that are dropped.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_until(
+    listener: TcpListener,
+    acceptor: AcceptorHandle,
+    policy: PolicyHandle,
+    sources: SourceRegistry,
+    store: Arc<dyn LeaseStore>,
+    audit: Arc<dyn AuditSink>,
+    spiffe_prefix: &str,
+    shutdown: impl Future<Output = ()>,
+    limits: ServeLimits,
+) -> Result<(), ServeError> {
     let state = Arc::new(State {
         policy,
+        tls: acceptor.clone(),
         sources,
         store,
         audit,
         spiffe_prefix: spiffe_prefix.to_string(),
         metrics: Metrics::default(),
+        critical: AtomicUsize::new(0),
     });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut conns = JoinSet::new();
+    tokio::pin!(shutdown);
 
     loop {
-        let (tcp, _) = listener.accept().await?;
-        let acceptor = acceptor.clone();
+        let (tcp, _) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(e) => {
+                    // EMFILE and friends are transient; returning would drop every open request.
+                    tracing::warn!(%e, "accept failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+            // Reap finished connections so the set does not grow without bound.
+            _ = conns.join_next(), if !conns.is_empty() => continue,
+        };
+        // One snapshot per connection: a cert or CA reload never changes an open handshake.
+        let acceptor = acceptor.load();
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let Ok(stream) = acceptor.accept(tcp).await else {
+        let mut stop = stop_rx.clone();
+        conns.spawn(async move {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await
+            else {
                 return;
             };
             let auth = stream
@@ -841,11 +992,40 @@ pub async fn serve_with_prefix(
                 let auth = auth.clone();
                 async move { Ok::<_, Infallible>(handle(state, auth, req).await) }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.idle_timeout)
+                .serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = stop.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+                _ = tokio::time::sleep(limits.max_conn_age) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
         });
     }
+
+    // Stop listening now: a client that still connects gets a refusal and can retry elsewhere,
+    // instead of waiting in the backlog until this process exits.
+    drop(listener);
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(limits.drain, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    let critical_deadline = tokio::time::Instant::now() + limits.critical_wait;
+    while state.critical.load(Ordering::SeqCst) > 0
+        && tokio::time::Instant::now() < critical_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

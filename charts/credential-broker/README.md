@@ -149,7 +149,7 @@ spec:
 | `service.type` | string | `"LoadBalancer"` | Kubernetes Service type (`LoadBalancer`, `ClusterIP`, or `NodePort`). |
 | `service.port` | int | `8443` | Service and container mTLS listen port. |
 | `service.loadBalancerIP` | string | `""` | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty). |
-| `tls.secretName` | string | `"broker-tls"` | TLS Secret mounted at `/tls` and watched via Stakater Reloader annotation. |
+| `tls.secretName` | string | `"broker-tls"` | TLS Secret mounted at `/tls`. The broker reloads cert, key and client CA in place; no restart or Reloader annotation is needed (requires an image with TLS reload). |
 | `tls.certManager.enabled` | bool | `false` | Render a `cert-manager.io/v1` `Certificate` resource. |
 | `tls.certManager.issuerRef.name` | string | `""` | `cert-manager` issuer name (required when `tls.certManager.enabled=true`). |
 | `tls.certManager.issuerRef.kind` | string | `"ClusterIssuer"` | `cert-manager` issuer kind (`ClusterIssuer` or `Issuer`). |
@@ -169,7 +169,7 @@ spec:
 | `kaneo.apiBase` | string | `""` | Optional Kaneo API base URL (`--kaneo-api-base` flag when non-empty). |
 | `kaneo.kvPath` | string | `""` | Optional OpenBao KV path for Kaneo service user (`--kaneo-kv-path` flag when non-empty). |
 | `spiffePrefix` | string | `""` (**required**) | Allowed SPIFFE URI prefix for mTLS client certificates (e.g. `spiffe://example.org/runner/`). |
-| `policyJson` | string | example read-only rule | Static JSON policy mounted at `/etc/credential-broker/policy.json`. |
+| `policyJson` | string | example read-only rule | JSON policy mounted at `/etc/credential-broker/policy.json`. The broker reloads it on change (poll, default 5 s) and on SIGHUP; a bad file keeps the old policy. |
 | `clientCaPem` | string | placeholder comment | Public CA PEM mounted at `/etc/credential-broker/client-ca.crt` to verify runner client certs. |
 | `resources` | object | `cpu: 25m`, `mem: 32Mi/128Mi` | Container resource requests and limits. |
 | `limitRange.enabled` | bool | `true` | Render a namespace `LimitRange`. |

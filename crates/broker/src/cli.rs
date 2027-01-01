@@ -126,6 +126,39 @@ pub struct Args {
         default_value = "spiffe://kauki.xyz/runner/"
     )]
     pub spiffe_prefix: String,
+
+    /// Seconds between checks of the policy file for changed content; 0 disables the check
+    /// (SIGHUP still reloads)
+    #[arg(long, env = "CRED_BROKER_POLICY_POLL_SECS", default_value_t = 5)]
+    pub policy_poll_secs: u64,
+
+    /// Seconds between checks of the TLS cert, key and client CA files; 0 disables the check
+    /// (SIGHUP still reloads). Reuses the policy poll interval when unset.
+    #[arg(long, env = "CRED_BROKER_TLS_POLL_SECS")]
+    pub tls_poll_secs: Option<u64>,
+
+    /// After SIGTERM, keep accepting this many seconds so the endpoint is removed from load
+    /// balancers before the listener closes
+    #[arg(long, env = "CRED_BROKER_SHUTDOWN_DELAY_SECS", default_value_t = 5)]
+    pub shutdown_delay_secs: u64,
+
+    /// Then wait up to this many seconds for open requests to finish
+    #[arg(long, env = "CRED_BROKER_DRAIN_SECS", default_value_t = 15)]
+    pub drain_secs: u64,
+
+    /// Then wait up to this many seconds for a mint already past the policy check to reach the
+    /// lease store (the three waits must stay below terminationGracePeriodSeconds)
+    #[arg(long, env = "CRED_BROKER_CRITICAL_WAIT_SECS", default_value_t = 5)]
+    pub critical_wait_secs: u64,
+
+    /// Close a keep-alive connection idle this many seconds
+    #[arg(long, env = "CRED_BROKER_IDLE_TIMEOUT_SECS", default_value_t = 60)]
+    pub idle_timeout_secs: u64,
+
+    /// Close a connection after its current request once it is this many seconds old; bounds how
+    /// long a client outlives a client CA rotation
+    #[arg(long, env = "CRED_BROKER_MAX_CONN_AGE_SECS", default_value_t = 600)]
+    pub max_conn_age_secs: u64,
 }
 
 impl Args {
