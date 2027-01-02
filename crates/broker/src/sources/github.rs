@@ -104,6 +104,13 @@ impl Default for RevokeProbeBackoff {
     }
 }
 
+/// Wall-time cap on one revoke: the DELETE, every probe and every backoff sleep.
+///
+/// Above `RevokeProbeBackoff::MAX_TOTAL_SLEEP` (10 s) so no accepted schedule is cut short by
+/// its sleeps alone, and below the 15 s shutdown drain so a release finishes before the
+/// connection is dropped. A revoke that hits it fails closed and locks the runner.
+pub const REVOKE_DEADLINE: Duration = Duration::from_secs(12);
+
 /// CredentialSource backing GitHub installation access tokens using an RSA key in OpenBao Transit.
 #[derive(Clone)]
 pub struct OpenBaoTransitGithub {
@@ -116,6 +123,7 @@ pub struct OpenBaoTransitGithub {
     openbao: Arc<OpenBaoClient>,
     http_client: reqwest::Client,
     revoke_probe_backoff: RevokeProbeBackoff,
+    revoke_deadline: Duration,
 }
 
 impl OpenBaoTransitGithub {
@@ -142,6 +150,7 @@ impl OpenBaoTransitGithub {
             openbao,
             http_client,
             revoke_probe_backoff: RevokeProbeBackoff::default(),
+            revoke_deadline: REVOKE_DEADLINE,
         }
     }
 
@@ -153,6 +162,12 @@ impl OpenBaoTransitGithub {
     /// Overrides the exponential backoff schedule used for the post-revoke 401 probe.
     pub fn with_revoke_probe_backoff(mut self, backoff: RevokeProbeBackoff) -> Self {
         self.revoke_probe_backoff = backoff;
+        self
+    }
+
+    /// Overrides `REVOKE_DEADLINE`, the wall-time cap on one revoke. Tests use a short one.
+    pub fn with_revoke_deadline(mut self, deadline: Duration) -> Self {
+        self.revoke_deadline = deadline;
         self
     }
 }
