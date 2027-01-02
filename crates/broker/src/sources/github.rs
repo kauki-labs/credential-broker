@@ -8,8 +8,12 @@
 //! - issues: read | write
 use std::{
     collections::HashSet,
+    future::Future,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -106,10 +110,97 @@ impl Default for RevokeProbeBackoff {
 
 /// Wall-time cap on one revoke: the DELETE, every probe and every backoff sleep.
 ///
-/// Above `RevokeProbeBackoff::MAX_TOTAL_SLEEP` (10 s) so no accepted schedule is cut short by
-/// its sleeps alone, and below the 15 s shutdown drain so a release finishes before the
-/// connection is dropped. A revoke that hits it fails closed and locks the runner.
+/// Above `RevokeProbeBackoff::MAX_TOTAL_SLEEP` (10 s) so the sleeps alone never reach it, and
+/// below the 15 s shutdown drain so a release finishes before the connection is dropped. Slow
+/// requests count against it too. A revoke that hits it fails closed and locks the runner.
 pub const REVOKE_DEADLINE: Duration = Duration::from_secs(12);
+
+/// What one post-revoke probe saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeVerdict {
+    /// 401: the token is dead.
+    Refused,
+    /// 2xx: the token still works, possibly because the revoke has not propagated yet.
+    Accepted,
+}
+
+/// Runs `revoke` under `deadline`; hitting it fails closed with the probe count so far.
+///
+/// `attempts` lives outside the timed future so the count survives the future being dropped.
+async fn within_revoke_deadline<Fut>(
+    deadline: Duration,
+    attempts: &AtomicUsize,
+    revoke: Fut,
+) -> Result<(), SourceError>
+where
+    Fut: Future<Output = Result<(), SourceError>>,
+{
+    match tokio::time::timeout(deadline, revoke).await {
+        Ok(result) => result,
+        Err(_) => Err(SourceError::Upstream(format!(
+            "revoke deadline of {:?} exceeded after {} probe attempts started",
+            deadline,
+            attempts.load(Ordering::Relaxed)
+        ))),
+    }
+}
+
+/// Probes until the token is refused, sleeping the backoff between accepted probes.
+///
+/// Fails closed once `backoff.max_attempts` probes all saw the token accepted. Any probe error
+/// ends the loop at once, tagged with the attempt it failed on. `attempts` counts the probes
+/// started.
+async fn probe_until_refused<F, Fut>(
+    backoff: RevokeProbeBackoff,
+    attempts: &AtomicUsize,
+    mut probe: F,
+) -> Result<(), SourceError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<ProbeVerdict, SourceError>>,
+{
+    let max_attempts = backoff.max_attempts.get();
+    let mut delay = backoff.initial_delay;
+    for attempt in 1..=max_attempts {
+        attempts.store(attempt, Ordering::Relaxed);
+        let verdict = match probe().await {
+            Ok(verdict) => verdict,
+            Err(SourceError::Upstream(msg)) => {
+                return Err(SourceError::Upstream(format!(
+                    "{msg} (on probe attempt {attempt})"
+                )))
+            }
+            Err(other) => return Err(other),
+        };
+        match verdict {
+            ProbeVerdict::Refused => {
+                if attempt > 1 {
+                    tracing::info!(
+                        attempts = attempt,
+                        "github revoke probe confirmed 401 after propagation retry"
+                    );
+                }
+                return Ok(());
+            }
+            ProbeVerdict::Accepted if attempt < max_attempts => {
+                tracing::debug!(
+                    attempt,
+                    max_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    "github revoke probe returned 2xx; retrying after propagation delay"
+                );
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+            }
+            ProbeVerdict::Accepted => {}
+        }
+    }
+    // Token still valid after the whole schedule: fail closed and lock the runner.
+    Err(SourceError::Upstream(format!(
+        "revoke probe failed: token still valid after {} attempts",
+        max_attempts
+    )))
+}
 
 /// CredentialSource backing GitHub installation access tokens using an RSA key in OpenBao Transit.
 #[derive(Clone)]
@@ -529,98 +620,233 @@ impl CredentialSource for OpenBaoTransitGithub {
 
     fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), SourceError>> {
         Box::pin(async move {
-            let token = handle;
-
-            // Step 1: DELETE /installation/token
-            let delete_url = format!("{}/installation/token", self.api_base);
-            let resp = self
-                .http_client
-                .delete(&delete_url)
-                .header("Authorization", format!("Bearer {}", token))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "credential-broker")
-                .send()
-                .await
-                .map_err(|e| {
-                    SourceError::RevokeFailed(format!("DELETE /installation/token failed: {}", e))
-                })?;
-
-            let status = resp.status();
-            // Accept 204 No Content or 401 Unauthorized (already revoked/expired)
-            if status != reqwest::StatusCode::NO_CONTENT
-                && status != reqwest::StatusCode::UNAUTHORIZED
-            {
-                let err_text = resp.text().await.unwrap_or_default();
-                let sanitized = sanitize_error(&err_text, &[token]);
-                return Err(SourceError::RevokeFailed(format!(
-                    "DELETE /installation/token returned status {}: {}",
-                    status, sanitized
-                )));
-            }
-            // Drain body so reqwest can return the TLS connection to the pool for the probe.
-            let _ = resp.bytes().await;
-
-            // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
-            // on 2xx to absorb GitHub edge revocation propagation lag before locking the runner.
-            let probe_url = format!("{}/installation/repositories", self.api_base);
-            let max_attempts = self.revoke_probe_backoff.max_attempts.get();
-            let mut delay = self.revoke_probe_backoff.initial_delay;
-
-            for attempt in 1..=max_attempts {
-                let probe_resp = self
-                    .http_client
-                    .get(&probe_url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .header("User-Agent", "credential-broker")
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        SourceError::Upstream(format!("revoke probe request failed: {}", e))
-                    })?;
-
-                match probe_resp.status() {
-                    reqwest::StatusCode::UNAUTHORIZED => {
-                        let _ = probe_resp.bytes().await;
-                        if attempt > 1 {
-                            tracing::info!(
-                                attempts = attempt,
-                                "github revoke probe confirmed 401 after propagation retry"
-                            );
-                        }
-                        return Ok(());
-                    }
-                    probe_status if probe_status.is_success() => {
-                        let _ = probe_resp.bytes().await;
-                        if attempt < max_attempts {
-                            tracing::debug!(
-                                attempt,
-                                max_attempts,
-                                status = probe_status.as_u16(),
-                                delay_ms = delay.as_millis() as u64,
-                                "github revoke probe returned 2xx; retrying after propagation delay"
-                            );
-                            tokio::time::sleep(delay).await;
-                            delay = delay.saturating_mul(2);
-                        }
-                    }
-                    probe_status => {
-                        let err_text = probe_resp.text().await.unwrap_or_default();
-                        let sanitized = sanitize_error(&err_text, &[token]);
-                        return Err(SourceError::Upstream(format!(
-                            "revoke probe unexpected status {}: {}",
-                            probe_status, sanitized
-                        )));
-                    }
-                }
-            }
-
-            // Token still valid after exhausting the retry schedule: fail closed and lock runner.
-            Err(SourceError::Upstream(
-                "revoke probe failed: token still valid".into(),
-            ))
+            let attempts = AtomicUsize::new(0);
+            within_revoke_deadline(
+                self.revoke_deadline,
+                &attempts,
+                self.delete_and_probe(handle, &attempts),
+            )
+            .await
         })
+    }
+}
+
+impl OpenBaoTransitGithub {
+    /// Revokes `token` with `DELETE /installation/token`, then probes until GitHub refuses it.
+    async fn delete_and_probe(
+        &self,
+        token: &str,
+        attempts: &AtomicUsize,
+    ) -> Result<(), SourceError> {
+        // Step 1: DELETE /installation/token
+        let delete_url = format!("{}/installation/token", self.api_base);
+        let resp = self
+            .http_client
+            .delete(&delete_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "credential-broker")
+            .send()
+            .await
+            .map_err(|e| {
+                SourceError::RevokeFailed(format!("DELETE /installation/token failed: {}", e))
+            })?;
+
+        let status = resp.status();
+        // Accept 204 No Content or 401 Unauthorized (already revoked/expired)
+        if status != reqwest::StatusCode::NO_CONTENT && status != reqwest::StatusCode::UNAUTHORIZED
+        {
+            let err_text = resp.text().await.unwrap_or_default();
+            let sanitized = sanitize_error(&err_text, &[token]);
+            return Err(SourceError::RevokeFailed(format!(
+                "DELETE /installation/token returned status {}: {}",
+                status, sanitized
+            )));
+        }
+        // Drain body so reqwest can return the TLS connection to the pool for the probe.
+        let _ = resp.bytes().await;
+
+        // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
+        // on 2xx to absorb GitHub edge revocation propagation lag before locking the runner.
+        let probe_url = format!("{}/installation/repositories", self.api_base);
+        probe_until_refused(self.revoke_probe_backoff, attempts, || {
+            self.probe_once(&probe_url, token)
+        })
+        .await
+    }
+
+    /// Sends one `GET /installation/repositories` with `token`: 401 is refused, 2xx accepted.
+    async fn probe_once(&self, probe_url: &str, token: &str) -> Result<ProbeVerdict, SourceError> {
+        let probe_resp = self
+            .http_client
+            .get(probe_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "credential-broker")
+            .send()
+            .await
+            .map_err(|e| SourceError::Upstream(format!("revoke probe request failed: {}", e)))?;
+
+        match probe_resp.status() {
+            reqwest::StatusCode::UNAUTHORIZED => {
+                let _ = probe_resp.bytes().await;
+                Ok(ProbeVerdict::Refused)
+            }
+            probe_status if probe_status.is_success() => {
+                let _ = probe_resp.bytes().await;
+                Ok(ProbeVerdict::Accepted)
+            }
+            probe_status => {
+                let err_text = probe_resp.text().await.unwrap_or_default();
+                let sanitized = sanitize_error(&err_text, &[token]);
+                Err(SourceError::Upstream(format!(
+                    "revoke probe unexpected status {}: {}",
+                    probe_status, sanitized
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod revoke_schedule {
+    use std::{collections::VecDeque, sync::Mutex};
+
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::server::ServeLimits;
+
+    /// Feeds `probe_until_refused` a scripted verdict per call; accepted once the script ends.
+    fn scripted(
+        verdicts: Vec<ProbeVerdict>,
+    ) -> impl FnMut() -> std::future::Ready<Result<ProbeVerdict, SourceError>> {
+        let script = Mutex::new(VecDeque::from(verdicts));
+        move || {
+            let next = script
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or(ProbeVerdict::Accepted);
+            std::future::ready(Ok(next))
+        }
+    }
+
+    #[test]
+    fn revoke_deadline_should_sit_between_the_sleep_cap_and_the_drain_budget() {
+        assert!(RevokeProbeBackoff::MAX_TOTAL_SLEEP < REVOKE_DEADLINE);
+        assert!(REVOKE_DEADLINE < ServeLimits::default().drain);
+        assert!(RevokeProbeBackoff::default().total_sleep() < REVOKE_DEADLINE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_should_succeed_after_exact_backoff_when_refused_on_third_attempt() {
+        let attempts = AtomicUsize::new(0);
+        let started = Instant::now();
+
+        let result = probe_until_refused(
+            RevokeProbeBackoff::default(),
+            &attempts,
+            scripted(vec![
+                ProbeVerdict::Accepted,
+                ProbeVerdict::Accepted,
+                ProbeVerdict::Refused,
+            ]),
+        )
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(started.elapsed(), Duration::from_millis(100 + 200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_should_fail_closed_at_exact_total_sleep_when_always_accepted() {
+        let backoff = RevokeProbeBackoff::default();
+        let attempts = AtomicUsize::new(0);
+        let started = Instant::now();
+
+        let result = probe_until_refused(backoff, &attempts, scripted(vec![])).await;
+
+        match result {
+            Err(SourceError::Upstream(msg)) => assert_eq!(
+                msg,
+                format!(
+                    "revoke probe failed: token still valid after {} attempts",
+                    RevokeProbeBackoff::DEFAULT_MAX_ATTEMPTS
+                )
+            ),
+            other => panic!("expected Upstream, got {other:?}"),
+        }
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            RevokeProbeBackoff::DEFAULT_MAX_ATTEMPTS
+        );
+        // No sleep after the last probe: the bound is exactly the schedule's total sleep.
+        assert_eq!(started.elapsed(), backoff.total_sleep());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_should_fail_closed_at_exact_deadline_when_probe_stalls() {
+        let attempts = AtomicUsize::new(0);
+        let started = Instant::now();
+        let stalled_probe = || async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(ProbeVerdict::Refused)
+        };
+
+        let result = within_revoke_deadline(
+            REVOKE_DEADLINE,
+            &attempts,
+            probe_until_refused(RevokeProbeBackoff::default(), &attempts, stalled_probe),
+        )
+        .await;
+
+        match result {
+            Err(SourceError::Upstream(msg)) => {
+                assert_eq!(
+                    msg,
+                    "revoke deadline of 12s exceeded after 1 probe attempts started"
+                )
+            }
+            other => panic!("expected Upstream, got {other:?}"),
+        }
+        assert_eq!(started.elapsed(), REVOKE_DEADLINE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_should_cut_a_max_schedule_of_slow_probes_at_the_deadline() {
+        // The largest schedule the CLI accepts (10 s of sleep) with 3 s probes: the first probe
+        // plus the sleep already pass the deadline, so the second probe never goes out.
+        let backoff = RevokeProbeBackoff {
+            max_attempts: NonZeroUsize::new(2).expect("non-zero"),
+            initial_delay: RevokeProbeBackoff::MAX_TOTAL_SLEEP,
+        };
+        let attempts = AtomicUsize::new(0);
+        let started = Instant::now();
+        let slow_accepting_probe = || async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(ProbeVerdict::Accepted)
+        };
+
+        let result = within_revoke_deadline(
+            REVOKE_DEADLINE,
+            &attempts,
+            probe_until_refused(backoff, &attempts, slow_accepting_probe),
+        )
+        .await;
+
+        match result {
+            Err(SourceError::Upstream(msg)) => {
+                assert_eq!(
+                    msg,
+                    "revoke deadline of 12s exceeded after 1 probe attempts started"
+                )
+            }
+            other => panic!("expected Upstream, got {other:?}"),
+        }
+        assert_eq!(started.elapsed(), REVOKE_DEADLINE);
     }
 }

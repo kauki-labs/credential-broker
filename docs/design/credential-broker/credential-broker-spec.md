@@ -225,7 +225,9 @@ Adversarial (negative) tests:
 **Architecture.** Each handed-out credential is a lease record in OpenBao: GitHub installation
 tokens (revoked with `DELETE /installation/token`) and OpenRouter keys (created with a limit and
 expiry, deleted by hash). A revoke worker handles expiry, teardown and anomalies. After a revoke,
-a probe expects a 401. A failed revoke marks the runner revoke-failed.
+a probe expects a 401. GitHub refuses a revoked token only after a short propagation delay, so
+the probe retries on a bounded backoff, and one wall-time deadline caps the whole revoke. A failed
+revoke marks the runner revoke-failed. A lockout record the broker cannot read refuses the mint.
 **Interfaces.** Input: a policy allow in mode B. Output: a credential and a lease id. Operations:
 renew, release, revoke-all-for-runner. Config surface: lease TTL, probe interval (pilot values).
 **Satisfies:** REQ-6, REQ-7.
@@ -245,6 +247,9 @@ Adversarial (negative) tests:
 |------|----------------|-----------------|
 | Revoke fails | Make the upstream revoke return an error | New leases to that runner denied; retry; alert raised (assert all three) |
 | Token still works after revoke | Fake upstream keeps accepting the token | Probe fails the check and raises an alert, not a silent success |
+| Revoke propagation lag | Fake upstream accepts the token for a few probes, then refuses it | Lease revoked; no lockout |
+| Upstream stalls the revoke | Fake upstream hangs the DELETE or the probe | Release ends at the revoke deadline and locks the runner |
+| Lockout record unreadable | Lease store errors on the lockout read | Mint refused with 503 and an error logged; no credential minted |
 | Runner exits without release | Kill the runner | The TTL revokes it |
 | Lease record lost | Delete a lease record in the store | Credential still expires by its own TTL; broker reports the orphan |
 

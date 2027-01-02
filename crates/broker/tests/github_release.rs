@@ -595,6 +595,42 @@ async fn release_should_lock_runner_and_log_attempts_when_probe_stays_200_past_b
     }
 }
 
+/// A probe that errors mid-retry locks the runner, and the WARN names the attempt it failed on.
+#[tokio::test]
+async fn release_should_lock_runner_and_log_attempt_when_probe_errors_after_a_retry() {
+    let logs = capture_logs();
+    let stub = GithubStub::start(
+        vec![StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR],
+        Duration::ZERO,
+        Duration::ZERO,
+    )
+    .await;
+    let (_dir, bao) = unused_openbao();
+    let broker =
+        Broker::with_memory_store(stub.source(bao).with_revoke_probe_backoff(fast_backoff())).await;
+    broker
+        .seed_github_lease("lease-probe-error", "ghs_release_t2e_token")
+        .await;
+
+    let (status, body) = broker
+        .request("DELETE", "/v1/leases/lease-probe-error", None)
+        .await
+        .expect("delete");
+
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(stub.probe_count.load(Ordering::SeqCst), 2);
+    assert!(broker.pilot_locked().await);
+    let warns = lines_with(&logs, "lease-probe-error");
+    let warn = warns
+        .iter()
+        .find(|l| l.starts_with("WARN") && l.contains("locking runner"))
+        .unwrap_or_else(|| panic!("no lockout WARN for lease-probe-error in {warns:?}"));
+    assert!(
+        warn.contains("on probe attempt 2"),
+        "attempt count missing: {warn}"
+    );
+}
+
 /// A stalled upstream must not stretch the release past the revoke deadline, and hitting the
 /// deadline fails closed. The stall (30 s) outlasts reqwest's own 10 s timeout, so only the
 /// deadline can answer inside the 3 s guard.
@@ -702,4 +738,5 @@ async fn mint_should_refuse_with_403_when_runner_is_locked() {
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("runner-locked"), "{body}");
     assert_eq!(broker.counting.mints.load(Ordering::SeqCst), 0);
+    assert_eq!(broker.metric("credbroker_denials_total").await, 1);
 }

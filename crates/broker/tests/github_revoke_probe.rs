@@ -251,10 +251,10 @@ async fn github_revoke_probe_should_fail_closed_after_exhausting_attempts_withou
     let result = source.revoke("ghs_still_active_token").await;
     match result {
         Err(SourceError::Upstream(msg)) => {
-            assert_eq!(msg, "revoke probe failed: token still valid");
+            assert_eq!(msg, "revoke probe failed: token still valid after 3 attempts");
         }
         other => panic!(
-            "expected Upstream(\"revoke probe failed: token still valid\"), got {:?}",
+            "expected Upstream(\"revoke probe failed: token still valid after 3 attempts\"), got {:?}",
             other
         ),
     }
