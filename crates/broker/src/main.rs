@@ -12,7 +12,7 @@ use credential_broker::{
     source::{InMemoryLeaseStore, LeaseStore, SourceRegistry},
     sources::{
         OpenBaoJwtSource, OpenBaoKvPoolSource, OpenBaoKvSource, OpenBaoTransitGithub,
-        OpenRouterLeaseSource, PassThroughSource,
+        OpenRouterLeaseSource, PassThroughSource, RevokeProbeBackoff,
     },
 };
 use tokio::net::TcpListener;
@@ -105,14 +105,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let (Some(app_id), Some(inst_id)) =
                 (&args.github_app_id, &args.github_installation_id)
             {
-                reg.register(Arc::new(OpenBaoTransitGithub::new(
-                    app_id,
-                    inst_id,
-                    &args.openbao_transit_mount,
-                    &args.github_transit_key,
-                    &args.github_api_base,
-                    client.clone(),
-                )));
+                let revoke_probe_backoff = RevokeProbeBackoff {
+                    max_attempts: std::num::NonZeroUsize::new(args.github_revoke_probe_attempts)
+                        .ok_or("github_revoke_probe_attempts must be at least 1")?,
+                    initial_delay: Duration::from_millis(args.github_revoke_probe_initial_delay_ms),
+                };
+                reg.register(Arc::new(
+                    OpenBaoTransitGithub::new(
+                        app_id,
+                        inst_id,
+                        &args.openbao_transit_mount,
+                        &args.github_transit_key,
+                        &args.github_api_base,
+                        client.clone(),
+                    )
+                    .with_revoke_probe_backoff(revoke_probe_backoff),
+                ));
             }
 
             reg.register(Arc::new(OpenBaoKvSource::new(
