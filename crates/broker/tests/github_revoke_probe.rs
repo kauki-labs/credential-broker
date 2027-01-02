@@ -178,16 +178,16 @@ async fn github_revoke_probe_should_succeed_when_propagation_lags_before_401() {
     assert_eq!(stub.delete_count.load(Ordering::SeqCst), 1);
     assert_eq!(stub.probe_count.load(Ordering::SeqCst), 3);
 
-    // Verify real backoff elapsed between retries (default initial delay 100ms then 200ms)
+    // Verify real backoff elapsed between retries (default initial delay 250ms then 500ms)
     let ts = stub.probe_timestamps.lock().expect("lock timestamps");
     assert_eq!(ts.len(), 3);
     assert!(
-        ts[1].duration_since(ts[0]) >= Duration::from_millis(50),
+        ts[1].duration_since(ts[0]) >= Duration::from_millis(150),
         "expected backoff before retry 1, got {:?}",
         ts[1].duration_since(ts[0])
     );
     assert!(
-        ts[2].duration_since(ts[1]) >= Duration::from_millis(150),
+        ts[2].duration_since(ts[1]) >= Duration::from_millis(350),
         "expected doubled backoff before retry 2, got {:?}",
         ts[2].duration_since(ts[1])
     );
@@ -212,6 +212,7 @@ async fn github_revoke_probe_should_succeed_immediately_on_first_401() {
     .with_revoke_probe_backoff(RevokeProbeBackoff {
         max_attempts: NonZeroUsize::new(6).expect("non-zero"),
         initial_delay: Duration::from_secs(5),
+        max_duration: Duration::from_secs(10),
     });
 
     let started = Instant::now();
@@ -246,15 +247,19 @@ async fn github_revoke_probe_should_fail_closed_after_exhausting_attempts_withou
         max_attempts: NonZeroUsize::new(3).expect("non-zero"),
         // Delays between attempts: 50ms + 100ms = 150ms. A buggy trailing 200ms sleep would exceed 150ms after the last probe.
         initial_delay: Duration::from_millis(50),
+        max_duration: Duration::from_secs(5),
     });
 
     let result = source.revoke("ghs_still_active_token").await;
     match result {
         Err(SourceError::Upstream(msg)) => {
-            assert_eq!(msg, "revoke probe failed: token still valid");
+            assert_eq!(
+                msg,
+                "revoke probe failed after 3 attempts: token still valid"
+            );
         }
         other => panic!(
-            "expected Upstream(\"revoke probe failed: token still valid\"), got {:?}",
+            "expected Upstream(\"revoke probe failed after 3 attempts: token still valid\"), got {:?}",
             other
         ),
     }
@@ -298,13 +303,14 @@ async fn github_revoke_probe_should_fail_immediately_on_unexpected_status_and_sc
     .with_revoke_probe_backoff(RevokeProbeBackoff {
         max_attempts: NonZeroUsize::new(4).expect("non-zero"),
         initial_delay: Duration::from_millis(5),
+        max_duration: Duration::from_secs(5),
     });
 
     let result = source.revoke(secret_token).await;
     match result {
         Err(SourceError::Upstream(msg)) => {
             assert!(
-                msg.contains("revoke probe unexpected status 500"),
+                msg.contains("revoke probe unexpected status 500") && msg.contains("attempt 2"),
                 "unexpected error message: {}",
                 msg
             );
@@ -343,11 +349,20 @@ async fn github_revoke_probe_should_run_single_probe_when_max_attempts_is_one() 
     .with_revoke_probe_backoff(RevokeProbeBackoff {
         max_attempts: NonZeroUsize::new(1).expect("non-zero"),
         initial_delay: Duration::from_secs(5),
+        max_duration: Duration::from_secs(10),
     });
 
     let started = Instant::now();
     let result = source.revoke("ghs_single_shot").await;
-    assert!(matches!(result, Err(SourceError::Upstream(_))));
+    match result {
+        Err(SourceError::Upstream(msg)) => {
+            assert_eq!(
+                msg,
+                "revoke probe failed after 1 attempt: token still valid"
+            );
+        }
+        other => panic!("expected 1-attempt failure, got {:?}", other),
+    }
     assert_eq!(stub.probe_count.load(Ordering::SeqCst), 1);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
@@ -377,15 +392,28 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
         "--github-revoke-probe-attempts",
         "1",
         "--github-revoke-probe-initial-delay-ms",
-        "0"
+        "0",
+        "--github-revoke-probe-max-duration-ms",
+        "1"
     ])
     .validate()
     .is_ok());
-    // 2 attempts with 10s delay = 10s total sleep (exactly at MAX_TOTAL_SLEEP).
+    // 2 attempts with 10s delay = 10s total sleep (exactly at default 10s max_duration).
     assert!(base_cli_args(&[
         "--github-revoke-probe-attempts",
         "2",
         "--github-revoke-probe-initial-delay-ms",
+        "10000"
+    ])
+    .validate()
+    .is_ok());
+    // 10s is the maximum allowed overall probe deadline (leaving 5s for DELETE inside 15s drain).
+    assert!(base_cli_args(&[
+        "--github-revoke-probe-attempts",
+        "2",
+        "--github-revoke-probe-initial-delay-ms",
+        "10000",
+        "--github-revoke-probe-max-duration-ms",
         "10000"
     ])
     .validate()
@@ -397,7 +425,17 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
     assert!(base_cli_args(&["--github-revoke-probe-attempts", "21"])
         .validate()
         .is_err());
-    // 20 attempts with 100ms delay would explode exponentially past 10s total sleep.
+    assert!(
+        base_cli_args(&["--github-revoke-probe-max-duration-ms", "0"])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        base_cli_args(&["--github-revoke-probe-max-duration-ms", "10001"])
+            .validate()
+            .is_err()
+    );
+    // 20 attempts with 100ms delay would explode exponentially past max_duration.
     assert!(base_cli_args(&[
         "--github-revoke-probe-attempts",
         "20",

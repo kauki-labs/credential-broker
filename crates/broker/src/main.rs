@@ -109,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_attempts: std::num::NonZeroUsize::new(args.github_revoke_probe_attempts)
                         .ok_or("github_revoke_probe_attempts must be at least 1")?,
                     initial_delay: Duration::from_millis(args.github_revoke_probe_initial_delay_ms),
+                    max_duration: Duration::from_millis(args.github_revoke_probe_max_duration_ms),
                 };
                 reg.register(Arc::new(
                     OpenBaoTransitGithub::new(

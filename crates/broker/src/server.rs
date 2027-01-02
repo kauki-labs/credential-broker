@@ -338,12 +338,18 @@ async fn handle_post_lease(
 
     // 1. Check if runner is locked out. Per runner, not per profile: the profile is
     // caller-asserted, so a per-profile lock could be dodged by sending another name.
-    if state
-        .store
-        .is_runner_locked(spiffe_id)
-        .await
-        .unwrap_or(false)
-    {
+    // Fail closed on store read errors so an OpenBao outage never bypasses a lockout.
+    let is_locked = match state.store.is_runner_locked(spiffe_id).await {
+        Ok(locked) => locked,
+        Err(e) => {
+            tracing::error!(spiffe_id, %e, "lease store read failed on mint lockout check");
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "store-failed"}),
+            );
+        }
+    };
+    if is_locked {
         state.metrics.denials_total.fetch_add(1, Ordering::Relaxed);
         let _ = state.audit.record(&AuditEvent {
             ts: current_timestamp(),
