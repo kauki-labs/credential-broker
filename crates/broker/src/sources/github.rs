@@ -57,30 +57,35 @@ fn is_valid_repo_name(name: &str) -> bool {
 
 /// Bounded exponential backoff schedule for the GitHub post-revoke verification probe.
 ///
-/// GitHub's `DELETE /installation/token` revocation can take a few hundred milliseconds to
-/// propagate across edge API nodes. Retrying only on `200 OK` avoids false runner lockouts
-/// while still failing closed if the token remains active past the schedule.
+/// GitHub's `DELETE /installation/token` revocation can take a few seconds to propagate across
+/// edge API nodes. Retrying only on `2xx` avoids false runner lockouts while still failing closed
+/// if the token remains active past the attempt budget or the overall wall-time deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevokeProbeBackoff {
     /// Total probe attempts (the first attempt runs immediately without sleeping).
     pub max_attempts: NonZeroUsize,
     /// Delay before the second attempt; each subsequent retry doubles via `saturating_mul(2)`.
     pub initial_delay: Duration,
+    /// Overall wall-time deadline covering all probe HTTP requests and backoff sleeps combined.
+    pub max_duration: Duration,
 }
 
 impl RevokeProbeBackoff {
-    /// Default attempt budget: 6 probes across 100 + 200 + 400 + 800 + 1600 = 3.1s total sleep.
+    /// Default attempt budget: 6 probes across 250 + 500 + 1000 + 2000 + 4000 = 7.75s total sleep.
     ///
-    /// Covers multi-second GitHub edge propagation lag while staying well below the broker's
-    /// default 15s drain budget.
+    /// Sits inside the 5-10s GitHub edge propagation window (#43) while leaving round-trip
+    /// headroom inside the 10s overall probe deadline and the 15s graceful drain budget.
     pub const DEFAULT_MAX_ATTEMPTS: usize = 6;
 
     /// Default initial retry delay before the second probe attempt, in milliseconds.
-    pub const DEFAULT_INITIAL_DELAY_MS: u64 = 100;
+    pub const DEFAULT_INITIAL_DELAY_MS: u64 = 250;
 
-    /// Maximum cumulative sleep allowed by CLI validation (10s), keeping worst-case retries
-    /// within the broker's graceful shutdown drain budget.
-    pub const MAX_TOTAL_SLEEP: Duration = Duration::from_secs(10);
+    /// Default overall wall-time deadline for the entire probe loop, in milliseconds (10s).
+    pub const DEFAULT_MAX_DURATION_MS: u64 = 10_000;
+
+    /// Maximum overall probe deadline allowed by CLI validation (15s), keeping worst-case
+    /// revokes within the broker's default graceful shutdown drain budget.
+    pub const MAX_ALLOWED_DURATION: Duration = Duration::from_secs(15);
 
     /// Returns the total sleep duration across all retries if every probe attempt returns 2xx.
     pub fn total_sleep(&self) -> Duration {
@@ -100,8 +105,95 @@ impl Default for RevokeProbeBackoff {
             max_attempts: NonZeroUsize::new(Self::DEFAULT_MAX_ATTEMPTS)
                 .expect("DEFAULT_MAX_ATTEMPTS is non-zero"),
             initial_delay: Duration::from_millis(Self::DEFAULT_INITIAL_DELAY_MS),
+            max_duration: Duration::from_millis(Self::DEFAULT_MAX_DURATION_MS),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Revoked,
+    StillValid { status: u16 },
+}
+
+fn attempt_noun(attempts: usize) -> &'static str {
+    if attempts == 1 {
+        "attempt"
+    } else {
+        "attempts"
+    }
+}
+
+/// Runs the post-revoke verification probe loop bounded by both `max_attempts` and a single
+/// overall `max_duration` wall-time deadline across all probe calls and sleeps.
+async fn run_revoke_probe<F, Fut>(
+    backoff: RevokeProbeBackoff,
+    mut probe_once: F,
+) -> Result<(), SourceError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<ProbeOutcome, SourceError>>,
+{
+    let max_attempts = backoff.max_attempts.get();
+    let deadline = tokio::time::Instant::now() + backoff.max_duration;
+    let mut delay = backoff.initial_delay;
+    let mut attempts_done: usize = 0;
+
+    for attempt in 1..=max_attempts {
+        let outcome = match tokio::time::timeout_at(deadline, probe_once()).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(SourceError::Upstream(format!(
+                    "revoke probe timed out after {} {} ({:?} deadline)",
+                    attempt,
+                    attempt_noun(attempt),
+                    backoff.max_duration
+                )));
+            }
+        };
+        attempts_done = attempt;
+
+        match outcome {
+            ProbeOutcome::Revoked => {
+                if attempt > 1 {
+                    tracing::info!(
+                        attempts = attempt,
+                        "github revoke probe confirmed 401 after propagation retry"
+                    );
+                }
+                return Ok(());
+            }
+            ProbeOutcome::StillValid { status } => {
+                if attempt < max_attempts {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() || delay >= remaining {
+                        return Err(SourceError::Upstream(format!(
+                            "revoke probe failed after {} {}: token still valid ({:?} deadline exceeded)",
+                            attempts_done,
+                            attempt_noun(attempts_done),
+                            backoff.max_duration
+                        )));
+                    }
+                    tracing::debug!(
+                        attempt,
+                        max_attempts,
+                        status,
+                        delay_ms = delay.as_millis() as u64,
+                        "github revoke probe returned 2xx; retrying after propagation delay"
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+            }
+        }
+    }
+
+    Err(SourceError::Upstream(format!(
+        "revoke probe failed after {} {}: token still valid",
+        attempts_done,
+        attempt_noun(attempts_done)
+    )))
 }
 
 /// CredentialSource backing GitHub installation access tokens using an RSA key in OpenBao Transit.
@@ -547,12 +639,9 @@ impl CredentialSource for OpenBaoTransitGithub {
             let _ = resp.bytes().await;
 
             // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
-            // on 2xx to absorb GitHub edge revocation propagation lag before locking the runner.
+            // on 2xx and a single wall-time deadline across all attempts and sleeps.
             let probe_url = format!("{}/installation/repositories", self.api_base);
-            let max_attempts = self.revoke_probe_backoff.max_attempts.get();
-            let mut delay = self.revoke_probe_backoff.initial_delay;
-
-            for attempt in 1..=max_attempts {
+            run_revoke_probe(self.revoke_probe_backoff, || async {
                 let probe_resp = self
                     .http_client
                     .get(&probe_url)
@@ -569,43 +658,138 @@ impl CredentialSource for OpenBaoTransitGithub {
                 match probe_resp.status() {
                     reqwest::StatusCode::UNAUTHORIZED => {
                         let _ = probe_resp.bytes().await;
-                        if attempt > 1 {
-                            tracing::info!(
-                                attempts = attempt,
-                                "github revoke probe confirmed 401 after propagation retry"
-                            );
-                        }
-                        return Ok(());
+                        Ok(ProbeOutcome::Revoked)
                     }
                     probe_status if probe_status.is_success() => {
                         let _ = probe_resp.bytes().await;
-                        if attempt < max_attempts {
-                            tracing::debug!(
-                                attempt,
-                                max_attempts,
-                                status = probe_status.as_u16(),
-                                delay_ms = delay.as_millis() as u64,
-                                "github revoke probe returned 2xx; retrying after propagation delay"
-                            );
-                            tokio::time::sleep(delay).await;
-                            delay = delay.saturating_mul(2);
-                        }
+                        Ok(ProbeOutcome::StillValid {
+                            status: probe_status.as_u16(),
+                        })
                     }
                     probe_status => {
                         let err_text = probe_resp.text().await.unwrap_or_default();
                         let sanitized = sanitize_error(&err_text, &[token]);
-                        return Err(SourceError::Upstream(format!(
+                        Err(SourceError::Upstream(format!(
                             "revoke probe unexpected status {}: {}",
                             probe_status, sanitized
-                        )));
+                        )))
                     }
                 }
-            }
-
-            // Token still valid after exhausting the retry schedule: fail closed and lock runner.
-            Err(SourceError::Upstream(
-                "revoke probe failed: token still valid".into(),
-            ))
+            })
+            .await
         })
+    }
+}
+
+#[cfg(test)]
+mod revoke_probe_clock_tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_probe_should_follow_exact_default_backoff_under_paused_clock() {
+        let mut outcomes = VecDeque::from([
+            Ok(ProbeOutcome::StillValid { status: 200 }),
+            Ok(ProbeOutcome::StillValid { status: 200 }),
+            Ok(ProbeOutcome::Revoked),
+        ]);
+        let mut calls = 0usize;
+        let started = tokio::time::Instant::now();
+
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+            calls += 1;
+            let next = outcomes
+                .pop_front()
+                .unwrap_or(Ok(ProbeOutcome::StillValid { status: 200 }));
+            async move { next }
+        })
+        .await;
+
+        assert!(res.is_ok(), "expected Ok(()), got {:?}", res);
+        assert_eq!(calls, 3);
+        // 250ms + 500ms = 750ms exact virtual time under paused clock.
+        assert_eq!(started.elapsed(), Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_probe_should_exhaust_default_schedule_without_trailing_sleep_under_paused_clock(
+    ) {
+        let mut calls = 0usize;
+        let started = tokio::time::Instant::now();
+
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+            calls += 1;
+            async { Ok(ProbeOutcome::StillValid { status: 200 }) }
+        })
+        .await;
+
+        match res {
+            Err(SourceError::Upstream(msg)) => {
+                assert_eq!(
+                    msg,
+                    "revoke probe failed after 6 attempts: token still valid"
+                );
+            }
+            other => panic!("expected exhaustion error, got {:?}", other),
+        }
+        assert_eq!(calls, 6);
+        // 250 + 500 + 1000 + 2000 + 4000 = 7750ms exact virtual time; no trailing 8000ms sleep.
+        assert_eq!(started.elapsed(), Duration::from_millis(7_750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_probe_should_abort_at_exact_wall_time_deadline_under_paused_clock() {
+        let mut calls = 0usize;
+        let started = tokio::time::Instant::now();
+
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+            calls += 1;
+            async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Ok(ProbeOutcome::StillValid { status: 200 })
+            }
+        })
+        .await;
+
+        match res {
+            Err(SourceError::Upstream(msg)) => {
+                assert!(
+                    msg.contains("2 attempts") && msg.contains("10s deadline"),
+                    "unexpected timeout error: {msg}"
+                );
+            }
+            other => panic!("expected deadline timeout error, got {:?}", other),
+        }
+        // Attempt 1 takes 6s + 250ms backoff = 6.25s; attempt 2 is cut off at 10s deadline.
+        assert_eq!(calls, 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_probe_should_not_sleep_past_deadline_when_remaining_budget_is_too_short() {
+        let mut calls = 0usize;
+        let started = tokio::time::Instant::now();
+
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+            calls += 1;
+            async {
+                tokio::time::sleep(Duration::from_millis(9_900)).await;
+                Ok(ProbeOutcome::StillValid { status: 200 })
+            }
+        })
+        .await;
+
+        match res {
+            Err(SourceError::Upstream(msg)) => {
+                assert!(
+                    msg.contains("1 attempt") && msg.contains("10s deadline exceeded"),
+                    "unexpected deadline exceeded error: {msg}"
+                );
+            }
+            other => panic!("expected deadline exceeded error, got {:?}", other),
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), Duration::from_millis(9_900));
     }
 }

@@ -452,11 +452,7 @@ impl CredentialSource for CountingSource {
     fn validate_narrowing(&self, rule_scope: &Value, _: Option<&Value>) -> Result<Value, Denied> {
         Ok(rule_scope.clone())
     }
-    fn mint<'a>(
-        &'a self,
-        _: &'a Value,
-        _: u64,
-    ) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
+    fn mint<'a>(&'a self, _: &'a Value, _: u64) -> BoxFuture<'a, Result<MintedLease, SourceError>> {
         Box::pin(async move {
             self.mint_count.fetch_add(1, Ordering::SeqCst);
             Ok(MintedLease {
@@ -481,7 +477,10 @@ impl LeaseStore for FailingLockReadStore {
     fn put<'a>(&'a self, lease: LeaseRecord) -> BoxFuture<'a, Result<(), StoreError>> {
         self.inner.put(lease)
     }
-    fn get<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<Option<LeaseRecord>, StoreError>> {
+    fn get<'a>(
+        &'a self,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<LeaseRecord>, StoreError>> {
         self.inner.get(lease_id)
     }
     fn mark_revoked<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
@@ -500,7 +499,10 @@ impl LeaseStore for FailingLockReadStore {
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         self.inner.abort_supersede(lease_id, claim)
     }
-    fn mark_runner_locked<'a>(&'a self, spiffe_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn mark_runner_locked<'a>(
+        &'a self,
+        spiffe_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         self.inner.mark_runner_locked(spiffe_id)
     }
     fn is_runner_locked<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, StoreError>> {
@@ -542,6 +544,7 @@ async fn server_release_should_increment_revoked_total_and_not_lock_when_probe_r
         .with_revoke_probe_backoff(RevokeProbeBackoff {
             max_attempts: std::num::NonZeroUsize::new(5).expect("non-zero"),
             initial_delay: Duration::from_millis(10),
+            max_duration: Duration::from_secs(5),
         }),
     );
 
@@ -581,8 +584,8 @@ async fn server_release_should_increment_revoked_total_and_not_lock_when_probe_r
 }
 
 #[tokio::test]
-async fn server_release_should_lock_runner_increment_lockouts_and_warn_with_attempt_count_and_no_token()
-{
+async fn server_release_should_lock_runner_increment_lockouts_and_warn_with_attempt_count_and_no_token(
+) {
     let _serial = serial();
     let logs = capture_logs();
     let secret_token = "ghs_sentinel_warn_log_secret_99";
@@ -605,6 +608,7 @@ async fn server_release_should_lock_runner_increment_lockouts_and_warn_with_atte
         .with_revoke_probe_backoff(RevokeProbeBackoff {
             max_attempts: std::num::NonZeroUsize::new(4).expect("non-zero"),
             initial_delay: Duration::from_millis(5),
+            max_duration: Duration::from_secs(5),
         }),
     );
 
@@ -686,7 +690,10 @@ async fn mint_should_fail_closed_with_503_and_error_log_when_lockout_store_read_
         .await
         .expect("POST /v1/leases");
 
-    assert_eq!(status, 503, "expected 503 Service Unavailable, got {resp:?}");
+    assert_eq!(
+        status, 503,
+        "expected 503 Service Unavailable, got {resp:?}"
+    );
     assert_eq!(resp["error"], "store-failed");
     assert_eq!(
         mint_count.load(Ordering::SeqCst),
@@ -700,5 +707,53 @@ async fn mint_should_fail_closed_with_503_and_error_log_when_lockout_store_read_
             .lines()
             .any(|l| l.contains("[ERROR]") && l.contains("openbao lockout read boom")),
         "expected ERROR log on lockout read failure, got:\n{all_logs}"
+    );
+}
+
+#[tokio::test]
+async fn github_revoke_probe_should_enforce_wall_time_deadline_over_real_http() {
+    // Each probe hangs 250ms before answering 200 OK; 6 attempts would take >1.5s without
+    // the single overall probe deadline, so a 350ms max_duration must cancel in-flight HTTP.
+    let stub = StubGithubServer::start(
+        vec![],
+        ProbeStep::delayed(
+            StatusCode::OK,
+            r#"{"total_count":1}"#,
+            Duration::from_millis(250),
+        ),
+    )
+    .await;
+    let (_dir, bao) = stub_openbao_client();
+    let source = OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key",
+        format!("http://{}", stub.addr),
+        bao,
+    )
+    .with_revoke_probe_backoff(RevokeProbeBackoff {
+        max_attempts: std::num::NonZeroUsize::new(6).expect("non-zero"),
+        initial_delay: Duration::from_millis(20),
+        max_duration: Duration::from_millis(350),
+    });
+
+    let started = std::time::Instant::now();
+    let result = source.revoke("ghs_slow_http_probe").await;
+    let elapsed = started.elapsed();
+
+    match result {
+        Err(SourceError::Upstream(msg)) => {
+            assert!(
+                msg.contains("timed out") && msg.contains("deadline"),
+                "expected deadline timeout error, got: {msg}"
+            );
+        }
+        other => panic!("expected deadline timeout error, got {:?}", other),
+    }
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "wall-time deadline did not bound slow HTTP probes (elapsed {:?})",
+        elapsed
     );
 }

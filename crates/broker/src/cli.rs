@@ -105,13 +105,21 @@ pub struct Args {
     )]
     pub github_revoke_probe_attempts: usize,
 
-    /// Initial backoff delay in milliseconds before retrying a 200 OK GitHub revoke probe (0..=10000)
+    /// Initial backoff delay in milliseconds before retrying a 2xx GitHub revoke probe (0..=15000)
     #[arg(
         long,
         env = "GH_REVOKE_PROBE_INITIAL_DELAY_MS",
         default_value_t = crate::sources::RevokeProbeBackoff::DEFAULT_INITIAL_DELAY_MS
     )]
     pub github_revoke_probe_initial_delay_ms: u64,
+
+    /// Overall wall-time deadline in milliseconds for the GitHub revoke probe loop (1..=15000)
+    #[arg(
+        long,
+        env = "GH_REVOKE_PROBE_MAX_DURATION_MS",
+        default_value_t = crate::sources::RevokeProbeBackoff::DEFAULT_MAX_DURATION_MS
+    )]
+    pub github_revoke_probe_max_duration_ms: u64,
 
     /// OpenRouter API base URL (overridable for testing)
     #[arg(
@@ -206,20 +214,33 @@ impl Args {
         else {
             return Err("--github-revoke-probe-attempts must be between 1 and 20".into());
         };
-        if self.github_revoke_probe_initial_delay_ms > 10_000 {
-            return Err("--github-revoke-probe-initial-delay-ms must be at most 10000".into());
+        let max_allowed_ms =
+            crate::sources::RevokeProbeBackoff::MAX_ALLOWED_DURATION.as_millis() as u64;
+        if !(1..=max_allowed_ms).contains(&self.github_revoke_probe_max_duration_ms) {
+            return Err(format!(
+                "--github-revoke-probe-max-duration-ms must be between 1 and {max_allowed_ms}"
+            ));
+        }
+        if self.github_revoke_probe_initial_delay_ms > self.github_revoke_probe_max_duration_ms {
+            return Err(
+                "--github-revoke-probe-initial-delay-ms must not exceed --github-revoke-probe-max-duration-ms"
+                    .into(),
+            );
         }
         let backoff = crate::sources::RevokeProbeBackoff {
             max_attempts,
             initial_delay: std::time::Duration::from_millis(
                 self.github_revoke_probe_initial_delay_ms,
             ),
+            max_duration: std::time::Duration::from_millis(
+                self.github_revoke_probe_max_duration_ms,
+            ),
         };
-        if backoff.total_sleep() > crate::sources::RevokeProbeBackoff::MAX_TOTAL_SLEEP {
+        if backoff.total_sleep() > backoff.max_duration {
             return Err(format!(
-                "github revoke probe total backoff ({:?}) exceeds maximum allowed ({:?})",
+                "github revoke probe total backoff ({:?}) exceeds max duration ({:?})",
                 backoff.total_sleep(),
-                crate::sources::RevokeProbeBackoff::MAX_TOTAL_SLEEP
+                backoff.max_duration
             ));
         }
         Ok(())
