@@ -8,6 +8,7 @@
 //! - issues: read | write
 use std::{
     collections::HashSet,
+    num::NonZeroUsize,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -54,6 +55,40 @@ fn is_valid_repo_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
+/// Bounded exponential backoff schedule for the GitHub post-revoke verification probe.
+///
+/// GitHub's `DELETE /installation/token` revocation can take a few hundred milliseconds to
+/// propagate across edge API nodes. Retrying only on `200 OK` avoids false runner lockouts
+/// while still failing closed if the token remains active past the schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeProbeBackoff {
+    /// Total probe attempts (the first attempt runs immediately without sleeping).
+    pub max_attempts: NonZeroUsize,
+    /// Delay before the second attempt; each subsequent retry doubles via `saturating_mul(2)`.
+    pub initial_delay: Duration,
+}
+
+impl RevokeProbeBackoff {
+    /// Default attempt budget: 6 probes across 100 + 200 + 400 + 800 + 1600 = 3.1s total sleep.
+    ///
+    /// Covers multi-second GitHub edge propagation lag while staying well below the broker's
+    /// default 15s drain budget.
+    pub const DEFAULT_MAX_ATTEMPTS: usize = 6;
+
+    /// Default initial retry delay before the second probe attempt, in milliseconds.
+    pub const DEFAULT_INITIAL_DELAY_MS: u64 = 100;
+}
+
+impl Default for RevokeProbeBackoff {
+    fn default() -> Self {
+        Self {
+            max_attempts: NonZeroUsize::new(Self::DEFAULT_MAX_ATTEMPTS)
+                .expect("DEFAULT_MAX_ATTEMPTS is non-zero"),
+            initial_delay: Duration::from_millis(Self::DEFAULT_INITIAL_DELAY_MS),
+        }
+    }
+}
+
 /// CredentialSource backing GitHub installation access tokens using an RSA key in OpenBao Transit.
 #[derive(Clone)]
 pub struct OpenBaoTransitGithub {
@@ -65,6 +100,7 @@ pub struct OpenBaoTransitGithub {
     api_base: String,
     openbao: Arc<OpenBaoClient>,
     http_client: reqwest::Client,
+    revoke_probe_backoff: RevokeProbeBackoff,
 }
 
 impl OpenBaoTransitGithub {
@@ -90,11 +126,18 @@ impl OpenBaoTransitGithub {
             api_base: api_base.into().trim_end_matches('/').to_string(),
             openbao,
             http_client,
+            revoke_probe_backoff: RevokeProbeBackoff::default(),
         }
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Overrides the exponential backoff schedule used for the post-revoke 401 probe.
+    pub fn with_revoke_probe_backoff(mut self, backoff: RevokeProbeBackoff) -> Self {
+        self.revoke_probe_backoff = backoff;
         self
     }
 }
@@ -486,40 +529,64 @@ impl CredentialSource for OpenBaoTransitGithub {
                 )));
             }
 
-            // Step 2: Verification Probe GET /installation/repositories
+            // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
+            // on 200 OK to absorb GitHub edge revocation propagation lag before locking the runner.
             let probe_url = format!("{}/installation/repositories", self.api_base);
-            let probe_resp = self
-                .http_client
-                .get(&probe_url)
-                .header("Authorization", format!("Bearer {}", token))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "credential-broker")
-                .send()
-                .await
-                .map_err(|e| {
-                    SourceError::Upstream(format!("revoke probe request failed: {}", e))
-                })?;
+            let max_attempts = self.revoke_probe_backoff.max_attempts.get();
+            let mut delay = self.revoke_probe_backoff.initial_delay;
 
-            let probe_status = probe_resp.status();
-            if probe_status == reqwest::StatusCode::OK {
-                // Token still valid! Return Upstream error to trigger runner lockout
-                return Err(SourceError::Upstream(
-                    "revoke probe failed: token still valid".into(),
-                ));
+            for attempt in 1..=max_attempts {
+                let probe_resp = self
+                    .http_client
+                    .get(&probe_url)
+                    .header("Authorization", format!("Bearer {}", token))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "credential-broker")
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        SourceError::Upstream(format!("revoke probe request failed: {}", e))
+                    })?;
+
+                match probe_resp.status() {
+                    reqwest::StatusCode::UNAUTHORIZED => {
+                        if attempt > 1 {
+                            tracing::info!(
+                                attempts = attempt,
+                                "github revoke probe confirmed 401 after propagation retry"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    reqwest::StatusCode::OK => {
+                        drop(probe_resp);
+                        if attempt < max_attempts {
+                            tracing::debug!(
+                                attempt,
+                                max_attempts,
+                                delay_ms = delay.as_millis() as u64,
+                                "github revoke probe returned 200 OK; retrying after propagation delay"
+                            );
+                            tokio::time::sleep(delay).await;
+                            delay = delay.saturating_mul(2);
+                        }
+                    }
+                    probe_status => {
+                        let err_text = probe_resp.text().await.unwrap_or_default();
+                        let sanitized = sanitize_error(&err_text, &[token]);
+                        return Err(SourceError::Upstream(format!(
+                            "revoke probe unexpected status {}: {}",
+                            probe_status, sanitized
+                        )));
+                    }
+                }
             }
 
-            if probe_status != reqwest::StatusCode::UNAUTHORIZED {
-                let err_text = probe_resp.text().await.unwrap_or_default();
-                let sanitized = sanitize_error(&err_text, &[token]);
-                return Err(SourceError::Upstream(format!(
-                    "revoke probe unexpected status {}: {}",
-                    probe_status, sanitized
-                )));
-            }
-
-            // Probe returned 401: token is dead!
-            Ok(())
+            // Token still valid after exhausting the retry schedule: fail closed and lock runner.
+            Err(SourceError::Upstream(
+                "revoke probe failed: token still valid".into(),
+            ))
         })
     }
 }

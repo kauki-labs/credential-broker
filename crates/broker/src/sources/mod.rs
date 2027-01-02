@@ -8,7 +8,7 @@ pub mod openbao_jwt;
 pub mod openrouter;
 pub mod pass_through;
 
-pub use github::OpenBaoTransitGithub;
+pub use github::{OpenBaoTransitGithub, RevokeProbeBackoff};
 #[cfg(feature = "kaneo")]
 pub use kaneo::KaneoLeaseSource;
 pub use kv::OpenBaoKvSource;

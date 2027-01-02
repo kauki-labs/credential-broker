@@ -97,6 +97,22 @@ pub struct Args {
     #[arg(long, env = "GH_API_BASE", default_value = "https://api.github.com")]
     pub github_api_base: String,
 
+    /// Total attempts for the GitHub post-revoke 401 verification probe (1..=20)
+    #[arg(
+        long,
+        env = "GH_REVOKE_PROBE_ATTEMPTS",
+        default_value_t = crate::sources::RevokeProbeBackoff::DEFAULT_MAX_ATTEMPTS
+    )]
+    pub github_revoke_probe_attempts: usize,
+
+    /// Initial backoff delay in milliseconds before retrying a 200 OK GitHub revoke probe (0..=10000)
+    #[arg(
+        long,
+        env = "GH_REVOKE_PROBE_INITIAL_DELAY_MS",
+        default_value_t = crate::sources::RevokeProbeBackoff::DEFAULT_INITIAL_DELAY_MS
+    )]
+    pub github_revoke_probe_initial_delay_ms: u64,
+
     /// OpenRouter API base URL (overridable for testing)
     #[arg(
         long,
@@ -184,6 +200,12 @@ impl Args {
             return Err(
                 "--openbao-k8s-role is required when --openbao-k8s-jwt-file is specified".into(),
             );
+        }
+        if !(1..=20).contains(&self.github_revoke_probe_attempts) {
+            return Err("--github-revoke-probe-attempts must be between 1 and 20".into());
+        }
+        if self.github_revoke_probe_initial_delay_ms > 10_000 {
+            return Err("--github-revoke-probe-initial-delay-ms must be at most 10000".into());
         }
         Ok(())
     }

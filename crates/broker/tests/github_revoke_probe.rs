@@ -4,21 +4,26 @@ use std::{
     collections::VecDeque,
     io::Write,
     net::SocketAddr,
+    num::NonZeroUsize,
     os::unix::fs::OpenOptionsExt,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use clap::Parser;
 use credential_broker::{
+    cli::Args,
     openbao::OpenBaoClient,
-    source::CredentialSource,
-    sources::OpenBaoTransitGithub,
+    source::{CredentialSource, SourceError},
+    sources::{OpenBaoTransitGithub, RevokeProbeBackoff},
 };
 use http_body_util::Full;
-use hyper::{body::Bytes, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode};
+use hyper::{
+    body::Bytes, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode,
+};
 use hyper_util::rt::TokioIo;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -186,5 +191,215 @@ async fn github_revoke_probe_should_succeed_when_propagation_lags_before_401() {
         "expected non-decreasing backoff between retries: {:?} then {:?}",
         ts[1].duration_since(ts[0]),
         ts[2].duration_since(ts[1])
+    );
+}
+
+#[tokio::test]
+async fn github_revoke_probe_should_succeed_immediately_on_first_401() {
+    let stub = StubGithubProbeServer::start(vec![(
+        StatusCode::UNAUTHORIZED,
+        r#"{"message":"Bad credentials"}"#,
+    )])
+    .await;
+    let (_dir, bao) = stub_openbao_client();
+    let source = OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key",
+        format!("http://{}", stub.addr),
+        bao,
+    )
+    .with_revoke_probe_backoff(RevokeProbeBackoff {
+        max_attempts: NonZeroUsize::new(6).expect("non-zero"),
+        initial_delay: Duration::from_secs(5),
+    });
+
+    let started = Instant::now();
+    let result = source.revoke("ghs_immediate_401").await;
+    assert!(result.is_ok(), "expected Ok(()), got {:?}", result);
+    assert_eq!(stub.probe_count.load(Ordering::SeqCst), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "happy-path 401 should not sleep, elapsed {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn github_revoke_probe_should_fail_closed_after_exhausting_attempts_without_trailing_sleep() {
+    let stub = StubGithubProbeServer::start(vec![
+        (StatusCode::OK, r#"{"total_count":1}"#),
+        (StatusCode::OK, r#"{"total_count":1}"#),
+        (StatusCode::OK, r#"{"total_count":1}"#),
+    ])
+    .await;
+    let (_dir, bao) = stub_openbao_client();
+    let source = OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key",
+        format!("http://{}", stub.addr),
+        bao,
+    )
+    .with_revoke_probe_backoff(RevokeProbeBackoff {
+        max_attempts: NonZeroUsize::new(3).expect("non-zero"),
+        // Delays between attempts: 20ms + 40ms = 60ms. A buggy trailing 80ms sleep would exceed 140ms.
+        initial_delay: Duration::from_millis(20),
+    });
+
+    let result = source.revoke("ghs_still_active_token").await;
+    match result {
+        Err(SourceError::Upstream(msg)) => {
+            assert_eq!(msg, "revoke probe failed: token still valid");
+        }
+        other => panic!(
+            "expected Upstream(\"revoke probe failed: token still valid\"), got {:?}",
+            other
+        ),
+    }
+    assert_eq!(stub.delete_count.load(Ordering::SeqCst), 1);
+    assert_eq!(stub.probe_count.load(Ordering::SeqCst), 3);
+
+    let last_probe_at = *stub
+        .probe_timestamps
+        .lock()
+        .expect("lock timestamps")
+        .last()
+        .expect("at least one probe");
+    assert!(
+        last_probe_at.elapsed() < Duration::from_millis(50),
+        "must not sleep after the final failed probe (elapsed {:?})",
+        last_probe_at.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn github_revoke_probe_should_fail_immediately_on_unexpected_status_and_scrub_token() {
+    let secret_token = "ghs_secret_must_not_leak_in_error";
+    let stub = StubGithubProbeServer::start(vec![
+        (StatusCode::OK, r#"{"total_count":1}"#),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"message":"upstream boom for ghs_secret_must_not_leak_in_error"}"#,
+        ),
+        (StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#),
+    ])
+    .await;
+    let (_dir, bao) = stub_openbao_client();
+    let source = OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key",
+        format!("http://{}", stub.addr),
+        bao,
+    )
+    .with_revoke_probe_backoff(RevokeProbeBackoff {
+        max_attempts: NonZeroUsize::new(4).expect("non-zero"),
+        initial_delay: Duration::from_millis(5),
+    });
+
+    let result = source.revoke(secret_token).await;
+    match result {
+        Err(SourceError::Upstream(msg)) => {
+            assert!(
+                msg.contains("revoke probe unexpected status 500"),
+                "unexpected error message: {}",
+                msg
+            );
+            assert!(
+                !msg.contains(secret_token),
+                "error leaked raw token: {}",
+                msg
+            );
+            assert!(
+                msg.contains("[REDACTED]"),
+                "expected redacted token marker: {}",
+                msg
+            );
+        }
+        other => panic!("expected Upstream unexpected status error, got {:?}", other),
+    }
+    assert_eq!(stub.probe_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn github_revoke_probe_should_run_single_probe_when_max_attempts_is_one() {
+    let stub = StubGithubProbeServer::start(vec![
+        (StatusCode::OK, r#"{"total_count":1}"#),
+        (StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#),
+    ])
+    .await;
+    let (_dir, bao) = stub_openbao_client();
+    let source = OpenBaoTransitGithub::new(
+        "123456",
+        "7890",
+        "transit",
+        "github-app-key",
+        format!("http://{}", stub.addr),
+        bao,
+    )
+    .with_revoke_probe_backoff(RevokeProbeBackoff {
+        max_attempts: NonZeroUsize::new(1).expect("non-zero"),
+        initial_delay: Duration::from_secs(5),
+    });
+
+    let started = Instant::now();
+    let result = source.revoke("ghs_single_shot").await;
+    assert!(matches!(result, Err(SourceError::Upstream(_))));
+    assert_eq!(stub.probe_count.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+fn base_cli_args(extra: &[&str]) -> Args {
+    let mut argv = vec![
+        "credential-broker",
+        "--policy",
+        "/tmp/policy.json",
+        "--tls-cert",
+        "/tmp/cert.pem",
+        "--tls-key",
+        "/tmp/key.pem",
+        "--client-ca",
+        "/tmp/ca.pem",
+        "--audit-log",
+        "/tmp/audit.jsonl",
+    ];
+    argv.extend_from_slice(extra);
+    Args::try_parse_from(argv).expect("parse args")
+}
+
+#[test]
+fn cli_args_should_validate_github_revoke_probe_bounds() {
+    assert!(base_cli_args(&[]).validate().is_ok());
+    assert!(base_cli_args(&[
+        "--github-revoke-probe-attempts",
+        "1",
+        "--github-revoke-probe-initial-delay-ms",
+        "0"
+    ])
+    .validate()
+    .is_ok());
+    assert!(base_cli_args(&[
+        "--github-revoke-probe-attempts",
+        "20",
+        "--github-revoke-probe-initial-delay-ms",
+        "10000"
+    ])
+    .validate()
+    .is_ok());
+
+    assert!(base_cli_args(&["--github-revoke-probe-attempts", "0"])
+        .validate()
+        .is_err());
+    assert!(base_cli_args(&["--github-revoke-probe-attempts", "21"])
+        .validate()
+        .is_err());
+    assert!(
+        base_cli_args(&["--github-revoke-probe-initial-delay-ms", "10001"])
+            .validate()
+            .is_err()
     );
 }
