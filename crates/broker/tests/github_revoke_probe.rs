@@ -178,18 +178,17 @@ async fn github_revoke_probe_should_succeed_when_propagation_lags_before_401() {
     assert_eq!(stub.delete_count.load(Ordering::SeqCst), 1);
     assert_eq!(stub.probe_count.load(Ordering::SeqCst), 3);
 
-    // Verify real backoff elapsed between retries (default initial delay 100ms + 200ms = >= 250ms)
+    // Verify real backoff elapsed between retries (default initial delay 100ms then 200ms)
     let ts = stub.probe_timestamps.lock().expect("lock timestamps");
     assert_eq!(ts.len(), 3);
     assert!(
-        ts[1].duration_since(ts[0]).as_millis() >= 50,
+        ts[1].duration_since(ts[0]) >= Duration::from_millis(50),
         "expected backoff before retry 1, got {:?}",
         ts[1].duration_since(ts[0])
     );
     assert!(
-        ts[2].duration_since(ts[1]) >= ts[1].duration_since(ts[0]),
-        "expected non-decreasing backoff between retries: {:?} then {:?}",
-        ts[1].duration_since(ts[0]),
+        ts[2].duration_since(ts[1]) >= Duration::from_millis(150),
+        "expected doubled backoff before retry 2, got {:?}",
         ts[2].duration_since(ts[1])
     );
 }
@@ -245,8 +244,8 @@ async fn github_revoke_probe_should_fail_closed_after_exhausting_attempts_withou
     )
     .with_revoke_probe_backoff(RevokeProbeBackoff {
         max_attempts: NonZeroUsize::new(3).expect("non-zero"),
-        // Delays between attempts: 20ms + 40ms = 60ms. A buggy trailing 80ms sleep would exceed 140ms.
-        initial_delay: Duration::from_millis(20),
+        // Delays between attempts: 50ms + 100ms = 150ms. A buggy trailing 200ms sleep would exceed 150ms after the last probe.
+        initial_delay: Duration::from_millis(50),
     });
 
     let result = source.revoke("ghs_still_active_token").await;
@@ -269,7 +268,7 @@ async fn github_revoke_probe_should_fail_closed_after_exhausting_attempts_withou
         .last()
         .expect("at least one probe");
     assert!(
-        last_probe_at.elapsed() < Duration::from_millis(50),
+        last_probe_at.elapsed() < Duration::from_millis(150),
         "must not sleep after the final failed probe (elapsed {:?})",
         last_probe_at.elapsed()
     );
@@ -382,9 +381,10 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
     ])
     .validate()
     .is_ok());
+    // 2 attempts with 10s delay = 10s total sleep (exactly at MAX_TOTAL_SLEEP).
     assert!(base_cli_args(&[
         "--github-revoke-probe-attempts",
-        "20",
+        "2",
         "--github-revoke-probe-initial-delay-ms",
         "10000"
     ])
@@ -397,6 +397,15 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
     assert!(base_cli_args(&["--github-revoke-probe-attempts", "21"])
         .validate()
         .is_err());
+    // 20 attempts with 100ms delay would explode exponentially past 10s total sleep.
+    assert!(base_cli_args(&[
+        "--github-revoke-probe-attempts",
+        "20",
+        "--github-revoke-probe-initial-delay-ms",
+        "100"
+    ])
+    .validate()
+    .is_err());
     assert!(
         base_cli_args(&["--github-revoke-probe-initial-delay-ms", "10001"])
             .validate()

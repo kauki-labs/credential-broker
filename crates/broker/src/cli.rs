@@ -201,11 +201,26 @@ impl Args {
                 "--openbao-k8s-role is required when --openbao-k8s-jwt-file is specified".into(),
             );
         }
-        if !(1..=20).contains(&self.github_revoke_probe_attempts) {
+        let Some(max_attempts) = std::num::NonZeroUsize::new(self.github_revoke_probe_attempts)
+            .filter(|n| n.get() <= 20)
+        else {
             return Err("--github-revoke-probe-attempts must be between 1 and 20".into());
-        }
+        };
         if self.github_revoke_probe_initial_delay_ms > 10_000 {
             return Err("--github-revoke-probe-initial-delay-ms must be at most 10000".into());
+        }
+        let backoff = crate::sources::RevokeProbeBackoff {
+            max_attempts,
+            initial_delay: std::time::Duration::from_millis(
+                self.github_revoke_probe_initial_delay_ms,
+            ),
+        };
+        if backoff.total_sleep() > crate::sources::RevokeProbeBackoff::MAX_TOTAL_SLEEP {
+            return Err(format!(
+                "github revoke probe total backoff ({:?}) exceeds maximum allowed ({:?})",
+                backoff.total_sleep(),
+                crate::sources::RevokeProbeBackoff::MAX_TOTAL_SLEEP
+            ));
         }
         Ok(())
     }

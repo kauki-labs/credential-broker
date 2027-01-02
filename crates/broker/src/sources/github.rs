@@ -77,6 +77,21 @@ impl RevokeProbeBackoff {
 
     /// Default initial retry delay before the second probe attempt, in milliseconds.
     pub const DEFAULT_INITIAL_DELAY_MS: u64 = 100;
+
+    /// Maximum cumulative sleep allowed by CLI validation (10s), keeping worst-case retries
+    /// within the broker's graceful shutdown drain budget.
+    pub const MAX_TOTAL_SLEEP: Duration = Duration::from_secs(10);
+
+    /// Returns the total sleep duration across all retries if every probe attempt returns 2xx.
+    pub fn total_sleep(&self) -> Duration {
+        let mut total = Duration::ZERO;
+        let mut delay = self.initial_delay;
+        for _ in 1..self.max_attempts.get() {
+            total = total.saturating_add(delay);
+            delay = delay.saturating_mul(2);
+        }
+        total
+    }
 }
 
 impl Default for RevokeProbeBackoff {
@@ -528,9 +543,11 @@ impl CredentialSource for OpenBaoTransitGithub {
                     status, sanitized
                 )));
             }
+            // Drain body so reqwest can return the TLS connection to the pool for the probe.
+            let _ = resp.bytes().await;
 
             // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
-            // on 200 OK to absorb GitHub edge revocation propagation lag before locking the runner.
+            // on 2xx to absorb GitHub edge revocation propagation lag before locking the runner.
             let probe_url = format!("{}/installation/repositories", self.api_base);
             let max_attempts = self.revoke_probe_backoff.max_attempts.get();
             let mut delay = self.revoke_probe_backoff.initial_delay;
@@ -551,6 +568,7 @@ impl CredentialSource for OpenBaoTransitGithub {
 
                 match probe_resp.status() {
                     reqwest::StatusCode::UNAUTHORIZED => {
+                        let _ = probe_resp.bytes().await;
                         if attempt > 1 {
                             tracing::info!(
                                 attempts = attempt,
@@ -559,14 +577,15 @@ impl CredentialSource for OpenBaoTransitGithub {
                         }
                         return Ok(());
                     }
-                    reqwest::StatusCode::OK => {
-                        drop(probe_resp);
+                    probe_status if probe_status.is_success() => {
+                        let _ = probe_resp.bytes().await;
                         if attempt < max_attempts {
                             tracing::debug!(
                                 attempt,
                                 max_attempts,
+                                status = probe_status.as_u16(),
                                 delay_ms = delay.as_millis() as u64,
-                                "github revoke probe returned 200 OK; retrying after propagation delay"
+                                "github revoke probe returned 2xx; retrying after propagation delay"
                             );
                             tokio::time::sleep(delay).await;
                             delay = delay.saturating_mul(2);
