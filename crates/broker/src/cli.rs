@@ -105,7 +105,7 @@ pub struct Args {
     )]
     pub github_revoke_probe_attempts: usize,
 
-    /// Initial backoff delay in milliseconds before retrying a 2xx GitHub revoke probe (0..=15000)
+    /// Initial backoff delay in milliseconds before retrying a 2xx GitHub revoke probe (0..=10000)
     #[arg(
         long,
         env = "GH_REVOKE_PROBE_INITIAL_DELAY_MS",
@@ -113,7 +113,7 @@ pub struct Args {
     )]
     pub github_revoke_probe_initial_delay_ms: u64,
 
-    /// Overall wall-time deadline in milliseconds for the GitHub revoke probe loop (1..=15000)
+    /// Overall wall-time deadline in milliseconds for the GitHub revoke probe loop (1..=10000)
     #[arg(
         long,
         env = "GH_REVOKE_PROBE_MAX_DURATION_MS",

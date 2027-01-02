@@ -83,9 +83,11 @@ impl RevokeProbeBackoff {
     /// Default overall wall-time deadline for the entire probe loop, in milliseconds (10s).
     pub const DEFAULT_MAX_DURATION_MS: u64 = 10_000;
 
-    /// Maximum overall probe deadline allowed by CLI validation (15s), keeping worst-case
-    /// revokes within the broker's default graceful shutdown drain budget.
-    pub const MAX_ALLOWED_DURATION: Duration = Duration::from_secs(15);
+    /// Maximum overall probe deadline allowed by CLI validation (10s).
+    ///
+    /// Combined with the 5s `DELETE /installation/token` timeout, worst-case `revoke()` stays
+    /// within the broker's default 15s graceful shutdown drain budget.
+    pub const MAX_ALLOWED_DURATION: Duration = Duration::from_secs(10);
 
     /// Returns the total sleep duration across all retries if every probe attempt returns 2xx.
     pub fn total_sleep(&self) -> Duration {
@@ -131,7 +133,7 @@ async fn run_revoke_probe<F, Fut>(
     mut probe_once: F,
 ) -> Result<(), SourceError>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(usize) -> Fut,
     Fut: std::future::Future<Output = Result<ProbeOutcome, SourceError>>,
 {
     let max_attempts = backoff.max_attempts.get();
@@ -140,7 +142,7 @@ where
     let mut attempts_done: usize = 0;
 
     for attempt in 1..=max_attempts {
-        let outcome = match tokio::time::timeout_at(deadline, probe_once()).await {
+        let outcome = match tokio::time::timeout_at(deadline, probe_once(attempt)).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => return Err(err),
             Err(_) => {
@@ -608,11 +610,13 @@ impl CredentialSource for OpenBaoTransitGithub {
         Box::pin(async move {
             let token = handle;
 
-            // Step 1: DELETE /installation/token
+            // Step 1: DELETE /installation/token (5s per-request timeout so DELETE + <=10s probe
+            // loop stays within the default 15s graceful shutdown drain budget).
             let delete_url = format!("{}/installation/token", self.api_base);
             let resp = self
                 .http_client
                 .delete(&delete_url)
+                .timeout(Duration::from_secs(5))
                 .header("Authorization", format!("Bearer {}", token))
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
@@ -641,38 +645,44 @@ impl CredentialSource for OpenBaoTransitGithub {
             // Step 2: Verification Probe GET /installation/repositories with short exponential backoff
             // on 2xx and a single wall-time deadline across all attempts and sleeps.
             let probe_url = format!("{}/installation/repositories", self.api_base);
-            run_revoke_probe(self.revoke_probe_backoff, || async {
-                let probe_resp = self
-                    .http_client
-                    .get(&probe_url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .header("User-Agent", "credential-broker")
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        SourceError::Upstream(format!("revoke probe request failed: {}", e))
-                    })?;
+            run_revoke_probe(self.revoke_probe_backoff, |attempt| {
+                let probe_url = &probe_url;
+                async move {
+                    let probe_resp = self
+                        .http_client
+                        .get(probe_url)
+                        .header("Authorization", format!("Bearer {}", token))
+                        .header("Accept", "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", "2022-11-28")
+                        .header("User-Agent", "credential-broker")
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            SourceError::Upstream(format!(
+                                "revoke probe request failed on attempt {}: {}",
+                                attempt, e
+                            ))
+                        })?;
 
-                match probe_resp.status() {
-                    reqwest::StatusCode::UNAUTHORIZED => {
-                        let _ = probe_resp.bytes().await;
-                        Ok(ProbeOutcome::Revoked)
-                    }
-                    probe_status if probe_status.is_success() => {
-                        let _ = probe_resp.bytes().await;
-                        Ok(ProbeOutcome::StillValid {
-                            status: probe_status.as_u16(),
-                        })
-                    }
-                    probe_status => {
-                        let err_text = probe_resp.text().await.unwrap_or_default();
-                        let sanitized = sanitize_error(&err_text, &[token]);
-                        Err(SourceError::Upstream(format!(
-                            "revoke probe unexpected status {}: {}",
-                            probe_status, sanitized
-                        )))
+                    match probe_resp.status() {
+                        reqwest::StatusCode::UNAUTHORIZED => {
+                            let _ = probe_resp.bytes().await;
+                            Ok(ProbeOutcome::Revoked)
+                        }
+                        probe_status if probe_status.is_success() => {
+                            let _ = probe_resp.bytes().await;
+                            Ok(ProbeOutcome::StillValid {
+                                status: probe_status.as_u16(),
+                            })
+                        }
+                        probe_status => {
+                            let err_text = probe_resp.text().await.unwrap_or_default();
+                            let sanitized = sanitize_error(&err_text, &[token]);
+                            Err(SourceError::Upstream(format!(
+                                "revoke probe unexpected status {} on attempt {}: {}",
+                                probe_status, attempt, sanitized
+                            )))
+                        }
                     }
                 }
             })
@@ -697,7 +707,7 @@ mod revoke_probe_clock_tests {
         let mut calls = 0usize;
         let started = tokio::time::Instant::now();
 
-        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), |_attempt| {
             calls += 1;
             let next = outcomes
                 .pop_front()
@@ -718,7 +728,7 @@ mod revoke_probe_clock_tests {
         let mut calls = 0usize;
         let started = tokio::time::Instant::now();
 
-        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), |_attempt| {
             calls += 1;
             async { Ok(ProbeOutcome::StillValid { status: 200 }) }
         })
@@ -743,7 +753,7 @@ mod revoke_probe_clock_tests {
         let mut calls = 0usize;
         let started = tokio::time::Instant::now();
 
-        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), |_attempt| {
             calls += 1;
             async {
                 tokio::time::sleep(Duration::from_secs(6)).await;
@@ -771,7 +781,7 @@ mod revoke_probe_clock_tests {
         let mut calls = 0usize;
         let started = tokio::time::Instant::now();
 
-        let res = run_revoke_probe(RevokeProbeBackoff::default(), || {
+        let res = run_revoke_probe(RevokeProbeBackoff::default(), |_attempt| {
             calls += 1;
             async {
                 tokio::time::sleep(Duration::from_millis(9_900)).await;

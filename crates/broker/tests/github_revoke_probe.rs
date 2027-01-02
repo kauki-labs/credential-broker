@@ -310,7 +310,7 @@ async fn github_revoke_probe_should_fail_immediately_on_unexpected_status_and_sc
     match result {
         Err(SourceError::Upstream(msg)) => {
             assert!(
-                msg.contains("revoke probe unexpected status 500"),
+                msg.contains("revoke probe unexpected status 500") && msg.contains("attempt 2"),
                 "unexpected error message: {}",
                 msg
             );
@@ -407,14 +407,14 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
     ])
     .validate()
     .is_ok());
-    // 15s is the maximum allowed overall probe deadline.
+    // 10s is the maximum allowed overall probe deadline (leaving 5s for DELETE inside 15s drain).
     assert!(base_cli_args(&[
         "--github-revoke-probe-attempts",
         "2",
         "--github-revoke-probe-initial-delay-ms",
-        "15000",
+        "10000",
         "--github-revoke-probe-max-duration-ms",
-        "15000"
+        "10000"
     ])
     .validate()
     .is_ok());
@@ -431,7 +431,7 @@ fn cli_args_should_validate_github_revoke_probe_bounds() {
             .is_err()
     );
     assert!(
-        base_cli_args(&["--github-revoke-probe-max-duration-ms", "15001"])
+        base_cli_args(&["--github-revoke-probe-max-duration-ms", "10001"])
             .validate()
             .is_err()
     );
